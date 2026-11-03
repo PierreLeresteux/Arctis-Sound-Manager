@@ -15,10 +15,15 @@ from __future__ import annotations
 
 import logging
 
+from arctis_sound_manager.platform_support import AUDIO_SUPPORTED, IS_MACOS
+
 logger = logging.getLogger(__name__)
 
 # Sonar channels that carry an EQ preset, in the order the mixer shows them.
 PRESET_CHANNELS = ("game", "chat", "media", "aux", "micro", "output")
+if IS_MACOS:
+    # What the soft EQ runs, as in the tray menu (tray_eq_presets).
+    PRESET_CHANNELS = ("game", "micro")
 
 
 class RemoteError(Exception):
@@ -80,6 +85,10 @@ def apply_preset(channel: str, name: str) -> None:
     macro = _load_macro(channel)
     _set_active_preset(channel, name)
 
+    if IS_MACOS:
+        _apply_to_soft_eq(channel, name, bands, macro)
+        return
+
     try:
         if apply_preset_spatial_tuning(channel, name):
             _call_daemon_spatial()
@@ -96,6 +105,25 @@ def apply_preset(channel: str, name: str) -> None:
         raise RemoteError(f"preset {name!r} could not be applied on {channel!r} (see the logs)")
 
 
+def _apply_to_soft_eq(channel: str, name: str, bands, macro: dict) -> None:
+    """macOS: no filter-chain, the daemon's soft EQ plays the curve (as
+    tray_eq_presets.SonarPresetApplier does)."""
+    from arctis_sound_manager.gui.sonar_page import (
+        _apply_soft_eq,
+        _apply_soft_mic,
+        apply_preset_spatial_tuning,
+    )
+    levels = (macro.get("basses", 0.0), macro.get("voix", 0.0), macro.get("aigus", 0.0))
+    if channel == "micro":
+        _apply_soft_mic(bands, *levels)
+        return
+    try:
+        apply_preset_spatial_tuning(channel, name)
+    except Exception as exc:  # noqa: BLE001 — the EQ still applies without it
+        logger.warning("Spatial tuning for preset %r not applied: %s", name, exc)
+    _apply_soft_eq(bands, *levels)
+
+
 def _call_daemon_spatial() -> None:
     import asyncio
 
@@ -104,6 +132,11 @@ def _call_daemon_spatial() -> None:
 
 
 # ── App routing ──────────────────────────────────────────────────────────────
+
+def _require_channels() -> None:
+    if not AUDIO_SUPPORTED:
+        raise RemoteError("there are no audio channels on this platform")
+
 
 def _channel_of(sink_name: str, channels: dict[str, str]) -> str | None:
     for ch, node in channels.items():
@@ -128,6 +161,7 @@ def list_streams() -> list[dict]:
     elsewhere; *saved* is the channel the router enforces for it, if any.
     One entry per app, however many streams it has open.
     """
+    _require_channels()
     import pulsectl
 
     from arctis_sound_manager.channel_control import CHANNELS
@@ -160,6 +194,7 @@ def route(app: str, channel: str) -> int:
     """Send *app* (its name or its override key) to *channel* and remember it,
     as dragging it onto that card does. Returns how many streams moved now;
     0 is fine — the router applies the saved choice when the app plays."""
+    _require_channels()
     import pulsectl
 
     from arctis_sound_manager.channel_control import CHANNELS

@@ -8,13 +8,17 @@ the media channel on connect, falling back to another output on disconnect
 from the idle cut. Split out of core.py; the methods are unchanged.
 """
 
+import asyncio
 import threading
 import time
+
+from arctis_sound_manager import device_state
 from arctis_sound_manager.audio_actions import AudioActionTimeout, get_queue
 from arctis_sound_manager.constants import PULSE_CHAT_NODE_NAME, PULSE_GAME_NODE_NAME, PULSE_MEDIA_NODE_NAME, STEELSERIES_VENDOR_ID
 from arctis_sound_manager.redirect_target import (ARCTIS_OWNED_SINK_NAMES,
                                                   fallback_output_sink,
                                                   resolve_for_settings)
+from arctis_sound_manager.platform_support import IS_MACOS
 
 
 # How long the headset must stay offline before "redirect on disconnect"
@@ -44,6 +48,9 @@ class RedirectMixin:
         the default back when it goes away.
         """
         if not self.general_settings.redirect_audio_on_connect or not self.is_device_online():
+            return
+        if IS_MACOS:
+            self._macos_take_default()
             return
 
         channel_index = getattr(self.general_settings, 'redirect_audio_on_connect_channel', 0) or 0
@@ -224,6 +231,9 @@ class RedirectMixin:
         """
         if not self.general_settings.redirect_audio_on_disconnect:
             return
+        if IS_MACOS:
+            self._macos_leave_default()
+            return
         redirect_device = self._disconnect_target()
         if not redirect_device:
             return
@@ -266,6 +276,10 @@ class RedirectMixin:
             return
         if getattr(self.device_config, 'generic', False) or self.is_device_online():
             return
+        if IS_MACOS:
+            # From the headset, or from where ASM moved the Mac's output.
+            self._macos_leave_default()
+            return
         previous = getattr(self, '_disconnect_redirected_to', None)
         current = self.pa_audio_manager.get_default_device()
         if previous and current is not None and previous in (
@@ -278,6 +292,103 @@ class RedirectMixin:
                 self._disconnect_redirected_to = target
             return
         self.redirect_audio_on_disconnect()
+
+    def _macos_output_balance(self) -> bool:
+        """Left and right output volume on macOS (output_balance.levels).
+
+        While the software equaliser plays, it scales each ear itself and
+        the headset's own balance stays even: applying both would count the
+        difference twice. Otherwise the headset's balance control (System
+        Settings › Sound's) carries the difference between the sides, on
+        devices that have one. Returns True when the device's balance moved.
+        """
+        from arctis_sound_manager import macos_routing, output_balance
+        engine = getattr(self, 'soft_eq', None)
+        if engine is not None:
+            engine.refresh_balance()
+        playing = engine is not None and engine.output.status.get('running', False)
+        factors = output_balance.levels(getattr(self, 'general_settings', None))
+        value = 0.5 if playing else output_balance.balance_value(factors)
+        if not hasattr(self, '_balance_touched'):
+            self._balance_touched: set[str] = set()
+        try:
+            changed = macos_routing.set_headset_balance(
+                value, wanted=device_state.get_physical_out_game() or '',
+                touched=self._balance_touched)
+        except LookupError as exc:
+            if not getattr(self, '_balance_unsupported_logged', False):
+                self._balance_unsupported_logged = True
+                self.logger.info("%s has no balance control: the left and right volume "
+                                 "apply while the software equaliser plays", exc)
+            return False
+        except OSError as exc:
+            self.logger.debug("output balance failed: %r", exc)
+            return False
+        self._balance_unsupported_logged = False
+        return changed is not None
+
+    def mic_autoswitch_source(self) -> str:
+        """The alternate mic the automatic switch moved to, '' while it is on
+        the headset's (macOS: the software equaliser's microphone reads it)."""
+        gs = getattr(self, 'general_settings', None)
+        alt = getattr(gs, 'micro_alt_source', '') or ''
+        if not alt or not int(getattr(gs, 'micro_autoswitch', 0) or 0):
+            return ''
+        return alt if getattr(gs, 'micro_input_source', '') == alt else ''
+
+    def _macos_switch_mic(self, target: str) -> None:
+        """The automatic mic switch on macOS (*target* as for Linux's
+        micro_input_source: '__auto__' or the alternate).
+
+        While the software equaliser processes the microphone, apps record
+        its BlackHole: its route swaps the mic it reads (mic_autoswitch_source),
+        and apps hear no change. Otherwise apps record the Mac's input, which
+        is moved instead.
+        """
+        from arctis_sound_manager.soft_eq import load_config
+        engine = getattr(self, 'soft_eq', None)
+        if engine is not None and load_config()['mic_enabled']:
+            try:
+                asyncio.get_running_loop().call_soon(engine.tick)
+            except RuntimeError:
+                pass            # off the loop: its next tick, within 2 s
+            return
+        from arctis_sound_manager import macos_routing
+        try:
+            macos_routing.take_input('' if target == '__auto__' else target,
+                                     fallback=device_state.get_physical_in() or '')
+        except OSError as exc:
+            self.logger.warning("Auto mic-switch: could not move the Mac's input: %r", exc)
+
+    def _macos_take_default(self) -> None:
+        """The Mac's output to the headset, or to the software equaliser's
+        BlackHole while it runs (macos_routing.take_default)."""
+        from arctis_sound_manager import macos_routing
+        from arctis_sound_manager.soft_eq import load_config
+        engine = getattr(self, 'soft_eq', None)
+        status = engine.output.status if engine is not None else {}
+        loopback = status.get('loopback', '') if status.get('running') else ''
+        # The equaliser's "Play on", else generic mode's device, else the headset.
+        wanted = load_config()['output_device'] or device_state.get_physical_out_game()
+        try:
+            macos_routing.take_default(loopback, wanted)
+        except OSError as exc:
+            self.logger.warning("could not move the Mac's output to the headset: %r", exc)
+
+    def _macos_leave_default(self) -> None:
+        """The Mac's output off the headset, to the device picked in Settings
+        (macos_routing.leave_default)."""
+        from arctis_sound_manager import macos_routing
+        generic = device_state.get_physical_out_game()
+        try:
+            moved_to = macos_routing.leave_default(
+                self.general_settings.redirect_audio_on_disconnect_device or '',
+                also=(generic,) if generic else (),
+                previous=getattr(self, '_disconnect_redirected_to', None) or '')
+            if moved_to:
+                self._disconnect_redirected_to = moved_to
+        except OSError as exc:
+            self.logger.warning("could not move the Mac's output off the headset: %r", exc)
 
     def _fallback_disconnect_sink(self) -> str | None:
         """Best sink to fall back to when no redirect device resolves

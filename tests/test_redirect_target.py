@@ -20,6 +20,14 @@ import pytest
 
 from arctis_sound_manager import redirect_target as rt
 
+
+@pytest.fixture(autouse=True)
+def _linux(pin_platform):
+    """PipeWire's sinks: on macOS the Mac's output is moved instead
+    (test_macos_routing)."""
+    pin_platform(macos=False)
+
+
 HDMI_71 = "alsa_output.pci-0000_09_00.1.hdmi-surround71"
 HDMI_ST = "alsa_output.pci-0000_09_00.1.hdmi-stereo"
 SPDIF = "alsa_output.pci-0000_0b_00.4.iec958-stereo"

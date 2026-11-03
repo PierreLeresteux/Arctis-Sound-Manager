@@ -108,6 +108,87 @@ def upgraded_under_us() -> str | None:
     return None
 
 
+# ── The daemon against the code on disk (macOS) ──────────────────────────────
+#
+# On macOS nothing restarts the daemon after an update: no package scriptlet,
+# no systemd. A new ASM.app, or a `git pull` in a checkout, leaves the old
+# daemon running next to a new GUI, which then sends it settings it does not
+# know and shows them flipping back. The daemon publishes what it runs
+# (runtime_info, in GetSettings) and the GUI compares it with the disk.
+
+
+def code_root() -> str:
+    """Where this process's code comes from: the app's executables, or the package."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def code_stamp() -> float | None:
+    """When the code under code_root() last changed: its newest file.
+
+    Every file, not the folder: an edit in place leaves a folder's time
+    alone. In ASM.app that is the executables, which a new copy of the app
+    replaces; elsewhere the package's .py files.
+    """
+    root = code_root()
+    frozen = getattr(sys, "frozen", False)
+    newest: float | None = None
+    for folder, dirs, files in os.walk(root):
+        if frozen:
+            dirs.clear()            # Contents/MacOS only
+        else:
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for name in files:
+            if not frozen and not name.endswith(".py"):
+                continue
+            try:
+                mtime = os.stat(os.path.join(folder, name)).st_mtime
+            except OSError:
+                continue
+            if newest is None or mtime > newest:
+                newest = mtime
+    return newest
+
+
+#: The code's stamp at startup: what this process is running.
+RUNNING_CODE_STAMP: float | None = code_stamp()
+
+
+def runtime_info() -> dict:
+    """What this process runs, for another one to compare with the disk."""
+    return {"version": RUNNING_VERSION, "code_root": code_root(),
+            "code_stamp": RUNNING_CODE_STAMP, "pid": os.getpid()}
+
+
+def code_changed_since(stamp: float | None) -> bool:
+    """True when the code on disk is newer than *stamp*."""
+    now = code_stamp()
+    return stamp is not None and now is not None and now > stamp
+
+
+def daemon_is_stale(settings: dict) -> bool:
+    """Whether the daemon behind this GetSettings payload runs older code.
+
+    A daemon that does not say what it runs predates this check, so it is
+    older than this GUI. Its files are compared only when it runs from the
+    same place as this GUI (the app and a checkout are different code), and
+    its version only when both are known.
+    """
+    if not isinstance(settings, dict) or "general" not in settings:
+        return False                # no answer from a daemon
+    runtime = settings.get("runtime")
+    if not isinstance(runtime, dict):
+        return True
+    version = runtime.get("version") or ""
+    on_disk = installed_version()
+    if version not in _UNKNOWN and on_disk not in _UNKNOWN and version != on_disk:
+        return True
+    if runtime.get("code_root") != code_root():
+        return False
+    return code_changed_since(runtime.get("code_stamp"))
+
+
 def restart_user_services() -> None:
     """Restart ASM's own user services, if they are running — systemd or dinit.
 

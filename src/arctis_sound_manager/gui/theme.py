@@ -9,6 +9,8 @@ import os
 import re
 from pathlib import Path
 
+from arctis_sound_manager.platform_support import IS_MACOS
+
 THEMES = {
     "steelseries": {
         "BG_MAIN": "#16191E", "BG_SIDEBAR": "#1B1E22", "BG_CARD": "#1C2026",
@@ -384,6 +386,8 @@ def install_stylesheet_dedup() -> None:
         original(self, sheet)
 
     setStyleSheet._asm_dedup = True
+    # For a sheet already in the active theme's colours (tooltip_style).
+    setStyleSheet._asm_original = original
     QWidget.setStyleSheet = setStyleSheet
 
 
@@ -542,6 +546,38 @@ def _chevron_icon(color: str, up: bool) -> str:
     return path.as_posix()
 
 
+def _ui_font_family() -> str:
+    """The family the whole UI is set in, as a QSS value.
+
+    Linux resolves the generic sans-serif through fontconfig. macOS has no
+    such alias: Qt builds its whole alias table to find one (about 200 ms at
+    startup, and a warning) and lands on the system UI font. Name that font
+    there instead. It needs a running application, which the module-level
+    APP_QSS below is built without.
+    """
+    if not IS_MACOS:
+        return 'sans-serif'
+    from PySide6.QtGui import QFontDatabase, QGuiApplication
+    if QGuiApplication.instance() is None:
+        return 'sans-serif'
+    return f'"{QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont).family()}"'
+
+
+def tooltip_qss(theme_name: str) -> str:
+    """The tooltip rule: the theme's card background and text."""
+    t = get_theme(theme_name)
+    return (
+        "QToolTip {\n"
+        f"    background-color: {t['BG_CARD']};\n"
+        f"    color: {t['TEXT_PRIMARY']};\n"
+        f"    border: 1px solid {t['BORDER']};\n"
+        "    border-radius: 6px;\n"
+        "    padding: 6px 8px;\n"
+        "    font-size: 10pt;\n"
+        "}"
+    )
+
+
 def build_qss(theme_name: str) -> str:
     """Generate the full application QSS for the given theme name."""
     t = get_theme(theme_name)
@@ -584,7 +620,7 @@ def build_qss(theme_name: str) -> str:
 QWidget {{
     background-color: {BG_MAIN_};
     color: {TEXT_PRIMARY_};
-    font-family: sans-serif;
+    font-family: {_ui_font_family()};
     font-size: 11pt;
 }}
 
@@ -603,15 +639,9 @@ QLabel {{
 /* Without an explicit rule, a tooltip inherits the QWidget background above
    but takes its text colour from the platform palette. On a dark theme under
    GNOME/Wayland that lands as dark-on-dark: the mixer help popup showed up as
-   a plain black rectangle with nothing readable in it (#146). */
-QToolTip {{
-    background-color: {BG_CARD_};
-    color: {TEXT_PRIMARY_};
-    border: 1px solid {BORDER_};
-    border-radius: 6px;
-    padding: 6px 8px;
-    font-size: 10pt;
-}}
+   a plain black rectangle with nothing readable in it (#146). The same rule
+   is also set on each tooltip itself (gui/tooltip_style.py). */
+{tooltip_qss(theme_name)}
 
 /* ── Regular push buttons ── */
 QPushButton {{

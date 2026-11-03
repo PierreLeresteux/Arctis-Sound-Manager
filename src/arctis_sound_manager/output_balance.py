@@ -38,6 +38,18 @@ def levels(general_settings: Any) -> tuple[float, float]:
     return _pct('output_volume_left'), _pct('output_volume_right')
 
 
+def balance_value(factors: tuple[float, float]) -> float:
+    """*factors* as one balance, 0.0 (left only) to 1.0 (right only), for
+    macOS's Balance control: the quieter side at its share of the louder.
+    Only the difference between the sides carries over, not a cut to both."""
+    left, right = factors
+    if left == right or max(left, right) <= 0:
+        return 0.5
+    if left > right:
+        return right / left / 2
+    return 1 - left / right / 2
+
+
 def _side(channel_name: str) -> str | None:
     name = channel_name.lower()
     if 'left' in name:

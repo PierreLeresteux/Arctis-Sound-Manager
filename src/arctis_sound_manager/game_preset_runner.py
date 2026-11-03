@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 
 from arctis_sound_manager import game_presets as gp
+from arctis_sound_manager.platform_support import IS_APP_BUNDLE, script_path
 from arctis_sound_manager.sonar_preset_files import (
     CFG,
     active_preset_name,
@@ -52,9 +53,17 @@ def _eq_mode(cfg: Path = CFG) -> str:
         return "custom"
 
 
+def _cli_command() -> list[str]:
+    """How to start asm-cli. In the macOS app ``sys.executable`` is the app's
+    own program, not a Python: running it would open a second window."""
+    if IS_APP_BUNDLE:
+        return [script_path("asm-cli")]
+    return [sys.executable, "-m", "arctis_sound_manager.scripts.cli"]
+
+
 def apply_with_cli(name: str) -> bool:
     """Apply *name* on the Game channel the way ``asm-cli preset`` does."""
-    cmd = [sys.executable, "-m", "arctis_sound_manager.scripts.cli", "preset", "game", name]
+    cmd = [*_cli_command(), "preset", "game", name]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=APPLY_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:
