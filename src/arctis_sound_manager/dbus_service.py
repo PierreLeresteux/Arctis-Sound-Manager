@@ -26,7 +26,9 @@ from arctis_sound_manager.constants import (DBUS_BUS_NAME,
                                             DBUS_STATUS_INTERFACE_NAME,
                                             DBUS_STATUS_OBJECT_PATH)
 from arctis_sound_manager.core import CoreEngine
+from arctis_sound_manager.platform_support import AUDIO_SUPPORTED, IS_MACOS
 from arctis_sound_manager.pactl import TypedPulseSinkInfo
+from arctis_sound_manager.runtime_staleness import runtime_info
 from arctis_sound_manager.settings import validate_config_setting_value
 from arctis_sound_manager import device_state
 
@@ -406,6 +408,10 @@ class ArctisManagerDbusSettingsService(ServiceInterface):
             },
         }
 
+        # What this daemon runs, so the GUI can see it is older than the code
+        # on disk and offer a restart (runtime_staleness.daemon_is_stale).
+        settings['runtime'] = runtime_info()
+
         generic = self.core_engine.generic_devices() if hasattr(self.core_engine, 'generic_devices') else None
         if generic is not None:
             settings['generic_device'] = generic
@@ -481,6 +487,26 @@ class ArctisManagerDbusSettingsService(ServiceInterface):
         except Exception as e:
             self.logger.error(f'SendEqCommand error: {e}')
             return False
+
+    @method('ReloadSoftEq')
+    def reload_soft_eq(self) -> 's': # type: ignore
+        """Re-read the Game channel's curve and soft_eq.json (macOS)."""
+        return json.dumps(self._soft_eq(reload=True))
+
+    @method('GetSoftEqStatus')
+    def get_soft_eq_status(self) -> 's': # type: ignore
+        return json.dumps(self._soft_eq(reload=False))
+
+    def _soft_eq(self, reload: bool) -> dict:
+        engine = getattr(self.core_engine, 'soft_eq', None)
+        if engine is None:
+            return {'available': False}
+        try:
+            status = engine.reload() if reload else engine.status
+        except Exception as e:
+            self.logger.error(f'soft EQ: {e!r}')
+            status = {**engine.status, 'error': str(e)}
+        return {'available': True, **status}
 
     @method('ReadHardwareEq')
     async def read_hardware_eq(self) -> 's': # type: ignore
@@ -600,8 +626,11 @@ class ArctisManagerDbusSettingsService(ServiceInterface):
                 return False
             gs.hrir_id = value
             gs.write_to_file()
-            from arctis_sound_manager.sonar_to_pipewire import apply_hrir_choice
-            apply_hrir_choice(value)
+            if AUDIO_SUPPORTED:
+                from arctis_sound_manager.sonar_to_pipewire import apply_hrir_choice
+                apply_hrir_choice(value)
+            elif getattr(self.core_engine, 'soft_eq', None) is not None:
+                self.core_engine.soft_eq.reload()      # macOS: the soft EQ's HRIR
             return True
 
         # Special case: Aux channel toggle (no ConfigSetting entry — GUI uses
@@ -755,6 +784,16 @@ class ArctisManagerDbusSettingsService(ServiceInterface):
                     daemon=True,
                 ).start()
 
+            if IS_MACOS and setting in ('generic_device_mode', 'generic_output_device',
+                                        'generic_input_device'):
+                # Take the generic device, or drop it, now rather than at the
+                # next start (core._setup_generic_device).
+                threading.Thread(
+                    target=self.core_engine.configure_virtual_sinks,
+                    name='asm-generic-mode-switch',
+                    daemon=True,
+                ).start()
+
             if setting == 'preferred_device':
                 # Apply the new preference right away instead of waiting for the
                 # next daemon start (issue #199, part 3). configure_virtual_sinks()
@@ -875,7 +914,13 @@ class ArctisManagerDbusSettingsService(ServiceInterface):
     @method('GetListOptions')
     def get_list_options(self, list_name: 's') -> 's': # type: ignore
         result = []
-        if list_name in ('pulse_audio_devices', 'external_audio_devices'):
+        if IS_MACOS and list_name in ('pulse_audio_devices', 'external_audio_devices',
+                                      'pulse_audio_sources'):
+            # CoreAudio's devices, by UID: no PipeWire sinks or sources here.
+            from arctis_sound_manager import macos_routing
+            result = macos_routing.choices(
+                'input' if list_name == 'pulse_audio_sources' else 'output')
+        elif list_name in ('pulse_audio_devices', 'external_audio_devices'):
             result = build_sink_options(
                 self.core_engine.pa_audio_manager.sink_list_wrapper(), list_name)
         elif list_name == 'hrir_files':
@@ -945,6 +990,23 @@ class BusNameTakenError(RuntimeError):
     """
 
 
+def process_command_line(pid: int) -> str:
+    """*pid*'s command line, '' when it cannot be read. From /proc on Linux;
+    macOS has no /proc, ps reads it there."""
+    if IS_MACOS:
+        import subprocess
+        try:
+            return subprocess.run(['/bin/ps', '-o', 'command=', '-p', str(int(pid))],
+                                  capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return ''
+    try:
+        raw = Path(f'/proc/{pid}/cmdline').read_bytes()
+    except OSError:
+        return ''
+    return raw.replace(b'\0', b' ').decode(errors='replace').strip()
+
+
 async def describe_name_owner(bus, name: str) -> str:
     """'pid N (cmdline)' of the connection owning *name*, or '' if unknown."""
     async def _call(member: str, arg: str):
@@ -963,11 +1025,7 @@ async def describe_name_owner(bus, name: str) -> str:
         pid = await _call('GetConnectionUnixProcessID', owner)
         if not pid:
             return f'connection {owner}'
-        try:
-            raw = Path(f'/proc/{pid}/cmdline').read_bytes()
-            cmd = raw.replace(b'\0', b' ').decode(errors='replace').strip()
-        except OSError:
-            cmd = ''
+        cmd = process_command_line(pid)
         return f'pid {pid} ({cmd})' if cmd else f'pid {pid}'
     except Exception:  # noqa: BLE001 — a description, never a second failure
         return ''

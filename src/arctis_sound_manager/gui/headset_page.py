@@ -34,6 +34,7 @@ from arctis_sound_manager.gui.headset_cards import (
 )
 from arctis_sound_manager.gui.qt_widgets.no_wheel_combo import NoWheelComboBox
 from arctis_sound_manager.gui.settings_widget import QSettingsWidget, status_key_names
+from arctis_sound_manager.platform_support import AUDIO_SUPPORTED, IS_MACOS
 import arctis_sound_manager.gui.theme as _theme
 from arctis_sound_manager.gui.theme import (
     ACCENT,
@@ -456,7 +457,10 @@ class HeadsetPage(QWidget):
         self._card_groups = wanted
         host = next((card for (section, _), card in zip(wanted, self._setting_cards)
                      if section == 'headset'), self._setting_cards[0] if self._setting_cards else None)
-        if host is not None:
+        # The levels are set on PipeWire's sink on Linux; on macOS by the
+        # software equaliser, or the headset's balance control
+        # (core._macos_output_balance).
+        if host is not None and (AUDIO_SUPPORTED or IS_MACOS):
             host.layout().addWidget(self._balance_widget)
             self._balance_widget.setVisible(True)
 

@@ -30,6 +30,7 @@ from arctis_sound_manager.constants import (PULSE_AUX_NODE_NAME,
                                             PULSE_GAME_NODE_NAME,
                                             PULSE_MEDIA_NODE_NAME,
                                             STEELSERIES_VENDOR_ID)
+from arctis_sound_manager.hidapi_transport import HidapiTransport, find_hidapi_paths
 from arctis_sound_manager.hidraw_transport import (USB_TRANSPORT_STATE_FILE, HidrawTransport,
                                                    find_hidraw_nodes)
 from arctis_sound_manager.loopback_manager import (LoopbackManager, make_specs,
@@ -62,6 +63,7 @@ from arctis_sound_manager.core_replay import (_RADIO_RECONNECT_PROBE_ATTEMPTS,
                                               init_entry_pause_seconds)
 from arctis_sound_manager.core_status import StatusMixin
 from arctis_sound_manager.core_watchdog import WatchdogMixin
+from arctis_sound_manager.platform_support import AUDIO_SUPPORTED, IS_MACOS
 
 # How often (in seconds) the loop retries detection when the device was not
 # ready during the initial scan. A device present at boot fires no udev 'add'
@@ -237,10 +239,15 @@ def _wants_hidraw(engine) -> bool:
     return isinstance(choice, int) and not isinstance(choice, bool) and choice == _USB_TRANSPORT_HIDRAW
 
 
-def _active_hidraw(engine) -> 'HidrawTransport | None':
-    """The open hidraw transport, or None on the libusb path."""
+def _active_hidraw(engine) -> 'HidrawTransport | HidapiTransport | None':
+    """The open hidraw transport (hidapi on macOS), or None on the libusb path."""
     transport = getattr(engine, '_hidraw', None)
-    return transport if isinstance(transport, HidrawTransport) else None
+    return transport if isinstance(transport, (HidrawTransport, HidapiTransport)) else None
+
+
+#: Transports that leave the interfaces to the OS: nothing to claim, release
+#: or hand back to the kernel.
+_SHARED_HID_TRANSPORTS = ('hidraw', 'hidapi')
 
 
 # (product id, monotonic time) -> answer of udev_checker.hidraw_rules_cover().
@@ -451,12 +458,20 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
         self._settings_sanity_key: str | None = None
 
         self.logger = logging.getLogger('CoreEngine')
-        self.pa_audio_manager = PulseAudioManager.get_instance()
+        if AUDIO_SUPPORTED:
+            self.pa_audio_manager = PulseAudioManager.get_instance()
+        else:
+            from arctis_sound_manager.audio_null import NullAudioManager
+            self.pa_audio_manager = cast(PulseAudioManager, NullAudioManager())
         self.usb_devices_monitor = USBDevicesMonitor.get_instance()
 
         # Dynamic loopback manager: owns the pw-loopback child processes for
         # Arctis_Game / Arctis_Chat / Arctis_Media virtual sinks.
-        self.loopback_manager = LoopbackManager()
+        if AUDIO_SUPPORTED:
+            self.loopback_manager = LoopbackManager()
+        else:
+            from arctis_sound_manager.audio_null import NullLoopbackManager
+            self.loopback_manager = cast(LoopbackManager, NullLoopbackManager())
 
         # Futures waiting on a specific reply opcode from listen_endpoint_loop
         # (e.g. read_hardware_eq()'s 0x32/0xA6 queries). Only that loop ever
@@ -862,6 +877,8 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
         self._main_event_loop = asyncio.get_running_loop()
         self.usb_devices_monitor.start()
         self.charging_case.scan()
+        if not AUDIO_SUPPORTED:
+            return self.loop()
         self._recover_hushed_outputs()
 
         # Apply the configured quantum (#183) — including 0, which is what
@@ -907,7 +924,7 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
         # Release the forced quantum (#183). It is a system-wide PipeWire
         # setting, so leaving it set would keep every other application on a
         # larger buffer for the rest of the session, long after ASM is gone.
-        if getattr(self.general_settings, 'pipewire_quantum', 0):
+        if AUDIO_SUPPORTED and getattr(self.general_settings, 'pipewire_quantum', 0):
             try:
                 from arctis_sound_manager.pw_utils import apply_force_quantum
                 apply_force_quantum(0)
@@ -1103,7 +1120,7 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
             # for its full timeout, and every failure path below backs off.
             await asyncio.sleep(0)
         except usb.core.USBError as e:
-            if isinstance(e, usb.core.USBTimeoutError) or e.errno == 110:  # ETIMEDOUT
+            if isinstance(e, usb.core.USBTimeoutError) or e.errno == errno.ETIMEDOUT:  # 110 on Linux, 60 on macOS
                 # A plain interrupt-read timeout is the NORMAL idle state — no
                 # frame was pending — not an error, so it must not be backed off
                 # from. The old 1 s sleep here left the endpoint deaf for a full
@@ -1171,7 +1188,7 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
                     self.logger.warning('EIO persists after re-acquisition attempt, forcing device reset')
                     self._eio_counts.pop(interface_id, None)
                     self.on_device_disconnected(0, 0)
-            elif e.errno == 75:  # EOVERFLOW — the device sent more than a packet
+            elif e.errno == errno.EOVERFLOW:  # the device sent more than a packet
                 self._on_listen_overflow(interface_id, e)
                 await asyncio.sleep(0.5)
             else:
@@ -1193,7 +1210,8 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
         # Unlike poll_task this is not tied to a connected headset: it watches
         # the audio graph, which outlives any single connection, and it must
         # not restart (and reset its once-per-session notice) on every replug.
-        xrun_task: asyncio.Task = asyncio.create_task(self._xrun_watch_loop())
+        xrun_task: asyncio.Task = asyncio.create_task(
+            self._xrun_watch_loop() if AUDIO_SUPPORTED else asyncio.sleep(0))
         last_rescan: float = 0.0
         while not self._stopping:
             if not self._device_ready:
@@ -1428,6 +1446,8 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
         Restores the EQ configs safe mode disabled, clears the latch and
         restarts the filter-chain. If the graph still genuinely crashes it
         re-arms safe mode. Returns True on success."""
+        if not AUDIO_SUPPORTED:
+            return False
         try:
             from arctis_sound_manager.sonar_to_pipewire import clear_safe_mode_and_restore
             clear_safe_mode_and_restore()
@@ -1441,10 +1461,14 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
 
         Settings store whichever id the picker offered — a ``node.nick`` from
         the Channels tab, a ``node.name`` elsewhere — so both are matched, the
-        same rule the rest of the app follows.
+        same rule the rest of the app follows. On macOS, a CoreAudio UID into
+        the output's name.
         """
         if not wanted:
             return None
+        if IS_MACOS:
+            from arctis_sound_manager import macos_routing
+            return macos_routing.resolve(wanted, 'output')
         try:
             import pulsectl
             with pulsectl.Pulse("asm-generic-resolve") as pulse:
@@ -1525,8 +1549,12 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
         self.device_status = None
         self.device_settings = None     # nor any headset settings to hold
 
-        source = self._resolve_sink_name(
-            getattr(settings, "generic_input_device", None) or "", source=True)
+        source_id = getattr(settings, "generic_input_device", None) or ""
+        if IS_MACOS:
+            from arctis_sound_manager import macos_routing
+            source = macos_routing.resolve(source_id, 'input') if source_id else None
+        else:
+            source = self._resolve_sink_name(source_id, source=True)
 
         # Game and Chat share one sink here. A real Arctis exposes two PCMs and
         # ASM separates them; a generic headset has one output, so both channels
@@ -1544,6 +1572,13 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
         self.logger.info(
             "Generic mode: channels on %s%s", sink,
             f", microphone from {source}" if source else ", no microphone configured")
+
+        if not AUDIO_SUPPORTED:
+            # macOS: no PipeWire graph to build. The software equaliser plays
+            # on this device, as on a headset (soft_eq's fallback_output).
+            self.redirect_to_media_sink()
+            self._device_ready = True
+            return True
 
         try:
             from arctis_sound_manager.sonar_to_pipewire import check_and_fix_stale_configs
@@ -1650,6 +1685,10 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
                 # Generic mode does without it, on a sink the user names (#189).
                 if self._setup_generic_device():
                     return
+                if not AUDIO_SUPPORTED and getattr(self.device_config, 'generic', False):
+                    # Generic mode turned off on macOS: drop its device now,
+                    # rather than at the next start.
+                    self.teardown()
                 # Log only on the first miss to avoid spamming every re-scan cycle.
                 if not self._logged_no_device:
                     self.logger.warning("No supported device connected, skipping virtual sink setup")
@@ -1738,6 +1777,17 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
                 # slow watch that may have been running for hours.
                 self._usb_permission_attempt = 0
                 self._usb_permission_watching = False
+
+            if not AUDIO_SUPPORTED:
+                # No audio graph to build (macOS): straight to the headset.
+                device_state.set_current_device(
+                    physical_out_game="", physical_out_chat="", physical_in="",
+                    spatial_engine=device_config.spatial_engine,
+                    device_name=device_config.name,
+                    channel_label=device_config.channel_label,
+                )
+                deferred = self._start_device_init(device_config)
+                return
 
             # Discover ALSA nodes for this device and update shared device state
             physical_out_game, physical_out_chat, physical_in = self._discover_physical_nodes(
@@ -1840,37 +1890,45 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
             self.setup_loopbacks()
             self._claim_default_source()
 
-            # SteelSeries' own GG engine waits this long after the USB
-            # transmitter (base station/dongle) enumerates before sending it
-            # any command at all — its `init-sleep-length`, up to 5s for the
-            # Nova Pro Omni/Elite/Wireless family, because the firmware is
-            # still booting. configure_virtual_sinks() runs on the pyudev
-            # observer thread (register_on_connect), which must not block —
-            # it is the single path for every USB hotplug event, not just
-            # this device's — so the wait is served by a timer instead of a
-            # plain time.sleep() here. _finish_configure_virtual_sinks() owns
-            # releasing _detect_lock and setting _device_configured_event
-            # once it runs; this method must not touch either on this path.
-            init_sleep = (device_config.init_sleep_length_ms or 0) / 1000
-            if init_sleep:
-                self.logger.info(
-                    "configure_virtual_sinks: waiting %.1fs for the transmitter "
-                    "to finish booting before init_device (init_sleep_length_ms)",
-                    init_sleep,
-                )
-                timer = threading.Timer(
-                    init_sleep, self._finish_configure_virtual_sinks, args=(device_config,))
-                timer.daemon = True
-                self._pending_init_timer = timer
-                deferred = True
-                timer.start()
-                return
-
-            self._finish_configure_virtual_sinks_body(device_config)
+            deferred = self._start_device_init(device_config)
         finally:
             if not deferred:
                 self._device_configured_event.set()
                 self._detect_lock.release()
+
+    def _start_device_init(self, device_config: DeviceConfiguration) -> bool:
+        """Send device_init now, or after the transmitter's boot delay.
+
+        Returns True when deferred to a timer, which then owns releasing
+        _detect_lock and setting _device_configured_event.
+        """
+        # SteelSeries' own GG engine waits this long after the USB
+        # transmitter (base station/dongle) enumerates before sending it
+        # any command at all — its `init-sleep-length`, up to 5s for the
+        # Nova Pro Omni/Elite/Wireless family, because the firmware is
+        # still booting. configure_virtual_sinks() runs on the pyudev
+        # observer thread (register_on_connect), which must not block —
+        # it is the single path for every USB hotplug event, not just
+        # this device's — so the wait is served by a timer instead of a
+        # plain time.sleep() here. _finish_configure_virtual_sinks() owns
+        # releasing _detect_lock and setting _device_configured_event
+        # once it runs; this method must not touch either on this path.
+        init_sleep = (device_config.init_sleep_length_ms or 0) / 1000
+        if init_sleep:
+            self.logger.info(
+                "configure_virtual_sinks: waiting %.1fs for the transmitter "
+                "to finish booting before init_device (init_sleep_length_ms)",
+                init_sleep,
+            )
+            timer = threading.Timer(
+                init_sleep, self._finish_configure_virtual_sinks, args=(device_config,))
+            timer.daemon = True
+            self._pending_init_timer = timer
+            timer.start()
+            return True
+
+        self._finish_configure_virtual_sinks_body(device_config)
+        return False
 
     def _finish_configure_virtual_sinks(self, device_config: DeviceConfiguration) -> None:
         """Timer callback for the init_sleep_length_ms deferral above.
@@ -2255,6 +2313,9 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
         self.logger.info(
             "Auto mic-switch (%s): Sonar Micro EQ input → %s",
             mode, "alternate mic" if target != '__auto__' else "headset mic")
+        if IS_MACOS:
+            self._macos_switch_mic(target)
+            return
         try:
             from arctis_sound_manager.sonar_to_pipewire import ensure_micro_capture_link
             ensure_micro_capture_link()
@@ -3034,7 +3095,17 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
         the kernel keeps the interfaces and ASM opens their /dev/hidraw*
         nodes instead (_open_hidraw). If that fails, this falls through to
         the libusb claim below, so the headset still works.
+
+        On macOS there is neither: the OS keeps the interfaces and hidapi is
+        the only way in, with no libusb fallback (_open_hidapi).
         """
+        if IS_MACOS:
+            if self._open_hidapi(usb_device, config):
+                self.permission_error = False
+                self._record_usb_transport('hidapi', None)
+                return True
+            self._record_usb_transport('none', getattr(self, '_hidraw_failure', None))
+            return False
         if _wants_hidraw(self) and not _hidraw_rules_allow(self, usb_device):
             # Rules from before 1.7.0: the node would stay root 0600. Trying
             # anyway hands the interface to the kernel driver and takes it back
@@ -3252,6 +3323,33 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
         self.logger.info("Using the hidraw transport for %s: %s", config.name, self._hidraw.describe())
         return True
 
+    def _open_hidapi(self, usb_device: TypedDevice, config: DeviceConfiguration) -> bool:
+        """Open the headset's HID interfaces through hidapi (macOS)."""
+        self._close_hidraw()
+        self._hidraw_failure = None
+        interfaces = self._hidraw_interfaces(config)
+        command = self._command_interface_number()
+        try:
+            paths = find_hidapi_paths(usb_device.idVendor, usb_device.idProduct, interfaces)
+        except ImportError as e:
+            self._hidraw_failure = f"hidapi is not installed ({e})"
+            self.logger.error("hidapi: %s — run `uv sync` to install it.", self._hidraw_failure)
+            return False
+        if command not in paths:
+            self._hidraw_failure = f"no HID device for command interface {command}"
+            self.logger.warning("hidapi: no HID device for command interface %d (found: %s)",
+                                command, ", ".join(str(i) for i in sorted(paths)) or "none")
+            return False
+        try:
+            self._hidraw = HidapiTransport(paths, usb_device.idVendor, usb_device.idProduct)
+        except OSError as e:
+            self._hidraw_failure = str(e)
+            self.logger.warning("hidapi: %s", e)
+            return False
+        self.usb_transport_active = 'hidapi'
+        self.logger.info("Using the hidapi transport for %s: %s", config.name, self._hidraw.describe())
+        return True
+
     def _record_usb_transport(self, active: str, fallback_reason: str | None) -> None:
         """Write which transport is talking to the headset, for the bug report.
 
@@ -3261,7 +3359,7 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
         """
         hidraw = _active_hidraw(self)
         state = {
-            'chosen': 'hidraw' if _wants_hidraw(self) else 'libusb',
+            'chosen': 'hidapi' if IS_MACOS else 'hidraw' if _wants_hidraw(self) else 'libusb',
             'active': active,
             'fallback_reason': fallback_reason,
             'device': self.device_config.name if self.device_config else None,
@@ -3305,7 +3403,7 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
         if _active_hidraw(self) is not None:
             self._close_hidraw()
             return
-        if getattr(self, 'usb_transport_active', 'libusb') == 'hidraw':
+        if getattr(self, 'usb_transport_active', 'libusb') in _SHARED_HID_TRANSPORTS:
             return
         for interface in self._all_used_interfaces(config):
             try:
@@ -3316,7 +3414,7 @@ class CoreEngine(WatchdogMixin, HealthMixin, RedirectMixin, LoopbacksMixin,
 
     def kernel_attach(self, usb_device: TypedDevice, config: DeviceConfiguration) -> bool:
         """Re-attach the kernel driver. Returns False on USB error (best effort)."""
-        if getattr(self, 'usb_transport_active', 'libusb') == 'hidraw':
+        if getattr(self, 'usb_transport_active', 'libusb') in _SHARED_HID_TRANSPORTS:
             # The kernel driver was never detached.
             return True
         self.logger.info(f"Re-attaching kernel driver for device: {usb_device.idProduct:04x}:{usb_device.idVendor:04x} ({config.name})")
