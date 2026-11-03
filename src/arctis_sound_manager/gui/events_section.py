@@ -32,6 +32,7 @@ from arctis_sound_manager.gui.headset_cards import POWER_ICON
 from arctis_sound_manager.gui.qt_widgets.q_dual_state import QDualState
 from arctis_sound_manager.gui.settings_widget import QSettingsWidget
 from arctis_sound_manager.i18n import I18n
+from arctis_sound_manager.platform_support import AUDIO_SUPPORTED, IS_MACOS
 
 CLOCK_ICON = os.path.join(IMAGES_DIR, "clock_icon.svg")
 EARBUD_ICON = os.path.join(IMAGES_DIR, "earbud_icon.svg")
@@ -45,6 +46,9 @@ EVENT_GENERAL_KEYS = (
     'micro_autoswitch', 'micro_alt_source', 'preset_sync_enabled',
 )
 EVENT_DEVICE_KEYS = ('pm_shutdown', 'auto_off_time_minutes', 'wear_sense')
+# Moving the sound and switching the mic: PipeWire on Linux, CoreAudio on
+# macOS (macos_routing, and the software equaliser's microphone).
+_ROUTING = AUDIO_SUPPORTED or IS_MACOS
 
 # micro_autoswitch values (settings.py): 0 off, 1 on (dis)connection, 2 on
 # mute, 3 both — see core.resolve_mic_autoswitch_target. Two independent
@@ -274,6 +278,8 @@ class QEventsSection(QWidget):
         self._mic_toggles: list[tuple[QDualState, int]] = []
 
         def mic_rows(bit: int) -> list[QWidget]:
+            if not _ROUTING:
+                return []       # see _refresh
             row, toggle = switch_row(_t('event_ctl_switch_mic'),
                                      lambda state, b=bit: self._on_mic_toggled(b, state))
             self._mic_toggles.append((toggle, bit))
@@ -286,7 +292,9 @@ class QEventsSection(QWidget):
 
         self._rows = {
             'connect': _EventRow(HEADPHONE_ICON, [
-                panel('general', 'redirect_audio_on_connect', 'redirect_audio_on_connect_channel',
+                # No channels on macOS: the Mac's output goes to the headset.
+                panel('general', 'redirect_audio_on_connect',
+                      *(('redirect_audio_on_connect_channel',) if AUDIO_SUPPORTED else ()),
                       labels={'redirect_audio_on_connect': move,
                               'redirect_audio_on_connect_channel': to_channel}),
                 *mic_rows(_MIC_CONNECTION_BIT)]),
@@ -376,8 +384,13 @@ class QEventsSection(QWidget):
                 return _t('event_mic_no_alt'), False
             return text_with_mic, True
 
+        def mic_outcomes(trigger_modes, text_with_mic):
+            return [mic_outcome(trigger_modes, text_with_mic)] if _ROUTING else []
+
         # Connects
-        if general.get('redirect_audio_on_connect', True):
+        if general.get('redirect_audio_on_connect', True) and not AUDIO_SUPPORTED:
+            sound = (_t('event_sound_to', device=settings.get('device_name') or 'Arctis'), True)
+        elif general.get('redirect_audio_on_connect', True):
             channel = I18n.translate('settings_values', _REDIRECT_CHANNELS.get(
                 int(general.get('redirect_audio_on_connect_channel', 0) or 0), 'redirect_channel_media'))
             sound = (_t('event_sound_to_channel', device=settings.get('device_name') or 'Arctis',
@@ -386,7 +399,7 @@ class QEventsSection(QWidget):
             sound = (_t('event_sound_stays'), False)
         rows['connect'].set_content(
             _t(f'event_connect_title_{who}'), _t(f'event_connect_when_{who}'),
-            [sound, mic_outcome(_MIC_ON_CONNECTION, _t(f'event_mic_to_headset_{who}'))])
+            [sound, *mic_outcomes(_MIC_ON_CONNECTION, _t(f'event_mic_to_headset_{who}'))])
         rows['connect'].setVisible(True)
 
         # Disconnects
@@ -399,7 +412,7 @@ class QEventsSection(QWidget):
             sound = (_t('event_sound_to', device=self._label('pulse_audio_devices', target)), True)
         rows['disconnect'].set_content(
             _t(f'event_disconnect_title_{who}'), _t(f'event_disconnect_when_{who}'),
-            [sound, mic_outcome(_MIC_ON_CONNECTION, _t('event_mic_to', mic=alt_name))])
+            [sound, *mic_outcomes(_MIC_ON_CONNECTION, _t('event_mic_to', mic=alt_name))])
         rows['disconnect'].setVisible(True)
 
         # Mic muted: only where the headset reports it (mic_status)
@@ -452,6 +465,11 @@ class QEventsSection(QWidget):
         # do nothing in this mode.
         if settings.get('generic_device') is not None:
             for key in ('connect', 'disconnect', 'mute', 'idle', 'wear'):
+                rows[key].setVisible(False)
+        # Without PipeWire or CoreAudio to do it, these rows would promise
+        # what never happens.
+        if not _ROUTING:
+            for key in ('connect', 'disconnect', 'mute'):
                 rows[key].setVisible(False)
 
     # ── Microphone switching: one bit per event of micro_autoswitch ──────────

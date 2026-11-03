@@ -3,6 +3,15 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _linux(monkeypatch):
+    # PipeWire's sinks; macOS goes through macos_routing (test_macos_routing).
+    from arctis_sound_manager import core
+    monkeypatch.setattr(core, 'IS_MACOS', False)
+
 
 def _engine(*, online=False, previous=None, default="", target="speakers"):
     from arctis_sound_manager.core import CoreEngine

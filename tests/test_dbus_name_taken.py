@@ -60,3 +60,20 @@ def test_name_taken_is_not_reported_as_a_crash(monkeypatch):
     else:
         raise AssertionError('expected SystemExit')
     assert reports == []
+
+
+def test_on_macos_the_command_line_comes_from_ps(monkeypatch):
+    # No /proc on macOS (#387 names the owner by its command line).
+    from arctis_sound_manager import dbus_service
+    monkeypatch.setattr(dbus_service, 'IS_MACOS', True)
+    text = dbus_service.process_command_line(os.getpid())
+    if sys.platform == 'darwin':
+        assert 'python' in text.lower()
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(cmd)
+        return SimpleNamespace(stdout='/usr/bin/asm-daemon -v\n')
+    monkeypatch.setattr('subprocess.run', fake_run)
+    assert dbus_service.process_command_line(42) == '/usr/bin/asm-daemon -v'
+    assert seen == [['/bin/ps', '-o', 'command=', '-p', '42']]

@@ -30,6 +30,7 @@ from arctis_sound_manager.constants import (PULSE_AUX_NODE_NAME,
                                             PULSE_GAME_NODE_NAME,
                                             PULSE_MEDIA_NODE_NAME,
                                             STEELSERIES_VENDOR_ID)
+from arctis_sound_manager.hidapi_transport import HidapiTransport, find_hidapi_paths
 from arctis_sound_manager.hidraw_transport import (USB_TRANSPORT_STATE_FILE, HidrawTransport,
                                                    find_hidraw_nodes)
 from arctis_sound_manager.loopback_manager import (LoopbackManager, make_specs,
@@ -44,6 +45,7 @@ from arctis_sound_manager.usb_reenumerate import (reset_via_usbfs,
                                                   refresh_libusb_context, sysfs_has_device)
 from arctis_sound_manager.utils import ObservableDict
 from arctis_sound_manager.oled_manager import OledManager
+from arctis_sound_manager.platform_support import AUDIO_SUPPORTED, IS_MACOS
 
 # How often (in seconds) the loop retries detection when the device was not
 # ready during the initial scan. A device present at boot fires no udev 'add'
@@ -219,10 +221,15 @@ def _wants_hidraw(engine) -> bool:
     return isinstance(choice, int) and not isinstance(choice, bool) and choice == _USB_TRANSPORT_HIDRAW
 
 
-def _active_hidraw(engine) -> 'HidrawTransport | None':
-    """The open hidraw transport, or None on the libusb path."""
+def _active_hidraw(engine) -> 'HidrawTransport | HidapiTransport | None':
+    """The open hidraw transport (hidapi on macOS), or None on the libusb path."""
     transport = getattr(engine, '_hidraw', None)
-    return transport if isinstance(transport, HidrawTransport) else None
+    return transport if isinstance(transport, (HidrawTransport, HidapiTransport)) else None
+
+
+#: Transports that leave the interfaces to the OS: nothing to claim, release
+#: or hand back to the kernel.
+_SHARED_HID_TRANSPORTS = ('hidraw', 'hidapi')
 
 
 # (product id, monotonic time) -> answer of udev_checker.hidraw_rules_cover().
@@ -527,12 +534,20 @@ class CoreEngine:
         self.general_settings = GeneralSettings.read_from_file()
 
         self.logger = logging.getLogger('CoreEngine')
-        self.pa_audio_manager = PulseAudioManager.get_instance()
+        if AUDIO_SUPPORTED:
+            self.pa_audio_manager = PulseAudioManager.get_instance()
+        else:
+            from arctis_sound_manager.audio_null import NullAudioManager
+            self.pa_audio_manager = cast(PulseAudioManager, NullAudioManager())
         self.usb_devices_monitor = USBDevicesMonitor.get_instance()
 
         # Dynamic loopback manager: owns the pw-loopback child processes for
         # Arctis_Game / Arctis_Chat / Arctis_Media virtual sinks.
-        self.loopback_manager = LoopbackManager()
+        if AUDIO_SUPPORTED:
+            self.loopback_manager = LoopbackManager()
+        else:
+            from arctis_sound_manager.audio_null import NullLoopbackManager
+            self.loopback_manager = cast(LoopbackManager, NullLoopbackManager())
 
         # Futures waiting on a specific reply opcode from listen_endpoint_loop
         # (e.g. read_hardware_eq()'s 0x32/0xA6 queries). Only that loop ever
@@ -1174,6 +1189,8 @@ class CoreEngine:
         set to before a setting changed (see output_balance.apply). Returns
         True when a volume changed.
         """
+        if IS_MACOS:
+            return self._macos_output_balance()
         from arctis_sound_manager import output_balance
         if not device_state.is_device_set():
             return False
@@ -1306,9 +1323,10 @@ class CoreEngine:
         (device attached) rebuilds the on-disk conf(s) and, only when something
         actually changed, restarts the ``filter-chain`` service to reload them.
         Runs off the D-Bus event loop (blocking restart). No-op when no device
-        is attached or when the confs already match the JSON.
+        is attached or when the confs already match the JSON, and where there
+        is no PipeWire (macOS).
         """
-        if not device_state.is_device_set():
+        if not AUDIO_SUPPORTED or not device_state.is_device_set():
             return
         if not self._spatial_apply_lock.acquire(blocking=False):
             # An apply is already restarting the filter-chain; it will pick up
@@ -1417,10 +1435,11 @@ class CoreEngine:
         regenerate_hesuvi_if_changed(), the same regen-without-restart half
         apply_spatial_audio_change() already builds on.
 
-        No-op when no device is attached. Returns whether anything changed
-        (informational only — the caller restarts unconditionally either way).
+        No-op when no device is attached, or with no PipeWire. Returns whether
+        anything changed (informational only — the caller restarts
+        unconditionally either way).
         """
-        if not device_state.is_device_set():
+        if not AUDIO_SUPPORTED or not device_state.is_device_set():
             return False
         try:
             from arctis_sound_manager.sonar_to_pipewire import regenerate_hesuvi_if_changed
@@ -2379,6 +2398,8 @@ class CoreEngine:
         self._main_event_loop = asyncio.get_running_loop()
         self.usb_devices_monitor.start()
         self.charging_case.scan()
+        if not AUDIO_SUPPORTED:
+            return self.loop()
 
         # Apply the configured quantum (#183) — including 0, which is what
         # makes this self-healing: if a previous run was killed before stop()
@@ -2423,7 +2444,7 @@ class CoreEngine:
         # Release the forced quantum (#183). It is a system-wide PipeWire
         # setting, so leaving it set would keep every other application on a
         # larger buffer for the rest of the session, long after ASM is gone.
-        if getattr(self.general_settings, 'pipewire_quantum', 0):
+        if AUDIO_SUPPORTED and getattr(self.general_settings, 'pipewire_quantum', 0):
             try:
                 from arctis_sound_manager.pw_utils import apply_force_quantum
                 apply_force_quantum(0)
@@ -2619,7 +2640,7 @@ class CoreEngine:
             # for its full timeout, and every failure path below backs off.
             await asyncio.sleep(0)
         except usb.core.USBError as e:
-            if isinstance(e, usb.core.USBTimeoutError) or e.errno == 110:  # ETIMEDOUT
+            if isinstance(e, usb.core.USBTimeoutError) or e.errno == errno.ETIMEDOUT:  # 110 on Linux, 60 on macOS
                 # A plain interrupt-read timeout is the NORMAL idle state — no
                 # frame was pending — not an error, so it must not be backed off
                 # from. The old 1 s sleep here left the endpoint deaf for a full
@@ -2687,7 +2708,7 @@ class CoreEngine:
                     self.logger.warning('EIO persists after re-acquisition attempt, forcing device reset')
                     self._eio_counts.pop(interface_id, None)
                     self.on_device_disconnected(0, 0)
-            elif e.errno == 75:  # EOVERFLOW — the device sent more than a packet
+            elif e.errno == errno.EOVERFLOW:  # the device sent more than a packet
                 self._on_listen_overflow(interface_id, e)
                 await asyncio.sleep(0.5)
             else:
@@ -2709,7 +2730,8 @@ class CoreEngine:
         # Unlike poll_task this is not tied to a connected headset: it watches
         # the audio graph, which outlives any single connection, and it must
         # not restart (and reset its once-per-session notice) on every replug.
-        xrun_task: asyncio.Task = asyncio.create_task(self._xrun_watch_loop())
+        xrun_task: asyncio.Task = asyncio.create_task(
+            self._xrun_watch_loop() if AUDIO_SUPPORTED else asyncio.sleep(0))
         last_rescan: float = 0.0
         while not self._stopping:
             if not self._device_ready:
@@ -2944,6 +2966,8 @@ class CoreEngine:
         Restores the EQ configs safe mode disabled, clears the latch and
         restarts the filter-chain. If the graph still genuinely crashes it
         re-arms safe mode. Returns True on success."""
+        if not AUDIO_SUPPORTED:
+            return False
         try:
             from arctis_sound_manager.sonar_to_pipewire import clear_safe_mode_and_restore
             clear_safe_mode_and_restore()
@@ -2957,10 +2981,14 @@ class CoreEngine:
 
         Settings store whichever id the picker offered — a ``node.nick`` from
         the Channels tab, a ``node.name`` elsewhere — so both are matched, the
-        same rule the rest of the app follows.
+        same rule the rest of the app follows. On macOS, a CoreAudio UID into
+        the output's name.
         """
         if not wanted:
             return None
+        if IS_MACOS:
+            from arctis_sound_manager import macos_routing
+            return macos_routing.resolve(wanted, 'output')
         try:
             import pulsectl
             with pulsectl.Pulse("asm-generic-resolve") as pulse:
@@ -3041,8 +3069,12 @@ class CoreEngine:
         self.device_status = None
         self.device_settings = None     # nor any headset settings to hold
 
-        source = self._resolve_sink_name(
-            getattr(settings, "generic_input_device", None) or "", source=True)
+        source_id = getattr(settings, "generic_input_device", None) or ""
+        if IS_MACOS:
+            from arctis_sound_manager import macos_routing
+            source = macos_routing.resolve(source_id, 'input') if source_id else None
+        else:
+            source = self._resolve_sink_name(source_id, source=True)
 
         # Game and Chat share one sink here. A real Arctis exposes two PCMs and
         # ASM separates them; a generic headset has one output, so both channels
@@ -3060,6 +3092,13 @@ class CoreEngine:
         self.logger.info(
             "Generic mode: channels on %s%s", sink,
             f", microphone from {source}" if source else ", no microphone configured")
+
+        if not AUDIO_SUPPORTED:
+            # macOS: no PipeWire graph to build. The software equaliser plays
+            # on this device, as on a headset (soft_eq's fallback_output).
+            self.redirect_to_media_sink()
+            self._device_ready = True
+            return True
 
         try:
             from arctis_sound_manager.sonar_to_pipewire import check_and_fix_stale_configs
@@ -3162,6 +3201,10 @@ class CoreEngine:
                 # Generic mode does without it, on a sink the user names (#189).
                 if self._setup_generic_device():
                     return
+                if not AUDIO_SUPPORTED and getattr(self.device_config, 'generic', False):
+                    # Generic mode turned off on macOS: drop its device now,
+                    # rather than at the next start.
+                    self.teardown()
                 # Log only on the first miss to avoid spamming every re-scan cycle.
                 if not self._logged_no_device:
                     self.logger.warning("No supported device connected, skipping virtual sink setup")
@@ -3250,6 +3293,17 @@ class CoreEngine:
                 # slow watch that may have been running for hours.
                 self._usb_permission_attempt = 0
                 self._usb_permission_watching = False
+
+            if not AUDIO_SUPPORTED:
+                # No audio graph to build (macOS): straight to the headset.
+                device_state.set_current_device(
+                    physical_out_game="", physical_out_chat="", physical_in="",
+                    spatial_engine=device_config.spatial_engine,
+                    device_name=device_config.name,
+                    channel_label=device_config.channel_label,
+                )
+                deferred = self._start_device_init(device_config)
+                return
 
             # Discover ALSA nodes for this device and update shared device state
             physical_out_game, physical_out_chat, physical_in = self._discover_physical_nodes(
@@ -3350,37 +3404,45 @@ class CoreEngine:
             self.setup_loopbacks()
             self._claim_default_source()
 
-            # SteelSeries' own GG engine waits this long after the USB
-            # transmitter (base station/dongle) enumerates before sending it
-            # any command at all — its `init-sleep-length`, up to 5s for the
-            # Nova Pro Omni/Elite/Wireless family, because the firmware is
-            # still booting. configure_virtual_sinks() runs on the pyudev
-            # observer thread (register_on_connect), which must not block —
-            # it is the single path for every USB hotplug event, not just
-            # this device's — so the wait is served by a timer instead of a
-            # plain time.sleep() here. _finish_configure_virtual_sinks() owns
-            # releasing _detect_lock and setting _device_configured_event
-            # once it runs; this method must not touch either on this path.
-            init_sleep = (device_config.init_sleep_length_ms or 0) / 1000
-            if init_sleep:
-                self.logger.info(
-                    "configure_virtual_sinks: waiting %.1fs for the transmitter "
-                    "to finish booting before init_device (init_sleep_length_ms)",
-                    init_sleep,
-                )
-                timer = threading.Timer(
-                    init_sleep, self._finish_configure_virtual_sinks, args=(device_config,))
-                timer.daemon = True
-                self._pending_init_timer = timer
-                deferred = True
-                timer.start()
-                return
-
-            self._finish_configure_virtual_sinks_body(device_config)
+            deferred = self._start_device_init(device_config)
         finally:
             if not deferred:
                 self._device_configured_event.set()
                 self._detect_lock.release()
+
+    def _start_device_init(self, device_config: DeviceConfiguration) -> bool:
+        """Send device_init now, or after the transmitter's boot delay.
+
+        Returns True when deferred to a timer, which then owns releasing
+        _detect_lock and setting _device_configured_event.
+        """
+        # SteelSeries' own GG engine waits this long after the USB
+        # transmitter (base station/dongle) enumerates before sending it
+        # any command at all — its `init-sleep-length`, up to 5s for the
+        # Nova Pro Omni/Elite/Wireless family, because the firmware is
+        # still booting. configure_virtual_sinks() runs on the pyudev
+        # observer thread (register_on_connect), which must not block —
+        # it is the single path for every USB hotplug event, not just
+        # this device's — so the wait is served by a timer instead of a
+        # plain time.sleep() here. _finish_configure_virtual_sinks() owns
+        # releasing _detect_lock and setting _device_configured_event
+        # once it runs; this method must not touch either on this path.
+        init_sleep = (device_config.init_sleep_length_ms or 0) / 1000
+        if init_sleep:
+            self.logger.info(
+                "configure_virtual_sinks: waiting %.1fs for the transmitter "
+                "to finish booting before init_device (init_sleep_length_ms)",
+                init_sleep,
+            )
+            timer = threading.Timer(
+                init_sleep, self._finish_configure_virtual_sinks, args=(device_config,))
+            timer.daemon = True
+            self._pending_init_timer = timer
+            timer.start()
+            return True
+
+        self._finish_configure_virtual_sinks_body(device_config)
+        return False
 
     def _finish_configure_virtual_sinks(self, device_config: DeviceConfiguration) -> None:
         """Timer callback for the init_sleep_length_ms deferral above.
@@ -4212,6 +4274,9 @@ class CoreEngine:
         self.logger.info(
             "Auto mic-switch (%s): Sonar Micro EQ input → %s",
             mode, "alternate mic" if target != '__auto__' else "headset mic")
+        if IS_MACOS:
+            self._macos_switch_mic(target)
+            return
         try:
             from arctis_sound_manager.sonar_to_pipewire import ensure_micro_capture_link
             ensure_micro_capture_link()
@@ -4250,6 +4315,9 @@ class CoreEngine:
         the default back when it goes away.
         """
         if not self.general_settings.redirect_audio_on_connect or not self.is_device_online():
+            return
+        if IS_MACOS:
+            self._macos_take_default()
             return
 
         channel_index = getattr(self.general_settings, 'redirect_audio_on_connect_channel', 0) or 0
@@ -4309,6 +4377,9 @@ class CoreEngine:
     def redirect_audio_on_disconnect(self):
         if not self.general_settings.redirect_audio_on_disconnect:
             return
+        if IS_MACOS:
+            self._macos_leave_default()
+            return
         redirect_device = self.general_settings.redirect_audio_on_disconnect_device
         if not redirect_device:
             # The toggle is a separate setting from the device it redirects to,
@@ -4366,6 +4437,10 @@ class CoreEngine:
             return
         if getattr(self.device_config, 'generic', False) or self.is_device_online():
             return
+        if IS_MACOS:
+            # From the headset, or from where ASM moved the Mac's output.
+            self._macos_leave_default()
+            return
         previous = getattr(self, '_disconnect_redirected_to', None)
         current = self.pa_audio_manager.get_default_device()
         if previous and current is not None and previous in (
@@ -4378,6 +4453,103 @@ class CoreEngine:
                 self._disconnect_redirected_to = target
             return
         self.redirect_audio_on_disconnect()
+
+    def _macos_output_balance(self) -> bool:
+        """Left and right output volume on macOS (output_balance.levels).
+
+        While the software equaliser plays, it scales each ear itself and
+        the headset's own balance stays even: applying both would count the
+        difference twice. Otherwise the headset's balance control (System
+        Settings › Sound's) carries the difference between the sides, on
+        devices that have one. Returns True when the device's balance moved.
+        """
+        from arctis_sound_manager import macos_routing, output_balance
+        engine = getattr(self, 'soft_eq', None)
+        if engine is not None:
+            engine.refresh_balance()
+        playing = engine is not None and engine.output.status.get('running', False)
+        factors = output_balance.levels(getattr(self, 'general_settings', None))
+        value = 0.5 if playing else output_balance.balance_value(factors)
+        if not hasattr(self, '_balance_touched'):
+            self._balance_touched: set[str] = set()
+        try:
+            changed = macos_routing.set_headset_balance(
+                value, wanted=device_state.get_physical_out_game() or '',
+                touched=self._balance_touched)
+        except LookupError as exc:
+            if not getattr(self, '_balance_unsupported_logged', False):
+                self._balance_unsupported_logged = True
+                self.logger.info("%s has no balance control: the left and right volume "
+                                 "apply while the software equaliser plays", exc)
+            return False
+        except OSError as exc:
+            self.logger.debug("output balance failed: %r", exc)
+            return False
+        self._balance_unsupported_logged = False
+        return changed is not None
+
+    def mic_autoswitch_source(self) -> str:
+        """The alternate mic the automatic switch moved to, '' while it is on
+        the headset's (macOS: the software equaliser's microphone reads it)."""
+        gs = getattr(self, 'general_settings', None)
+        alt = getattr(gs, 'micro_alt_source', '') or ''
+        if not alt or not int(getattr(gs, 'micro_autoswitch', 0) or 0):
+            return ''
+        return alt if getattr(gs, 'micro_input_source', '') == alt else ''
+
+    def _macos_switch_mic(self, target: str) -> None:
+        """The automatic mic switch on macOS (*target* as for Linux's
+        micro_input_source: '__auto__' or the alternate).
+
+        While the software equaliser processes the microphone, apps record
+        its BlackHole: its route swaps the mic it reads (mic_autoswitch_source),
+        and apps hear no change. Otherwise apps record the Mac's input, which
+        is moved instead.
+        """
+        from arctis_sound_manager.soft_eq import load_config
+        engine = getattr(self, 'soft_eq', None)
+        if engine is not None and load_config()['mic_enabled']:
+            try:
+                asyncio.get_running_loop().call_soon(engine.tick)
+            except RuntimeError:
+                pass            # off the loop: its next tick, within 2 s
+            return
+        from arctis_sound_manager import macos_routing
+        try:
+            macos_routing.take_input('' if target == '__auto__' else target,
+                                     fallback=device_state.get_physical_in() or '')
+        except OSError as exc:
+            self.logger.warning("Auto mic-switch: could not move the Mac's input: %r", exc)
+
+    def _macos_take_default(self) -> None:
+        """The Mac's output to the headset, or to the software equaliser's
+        BlackHole while it runs (macos_routing.take_default)."""
+        from arctis_sound_manager import macos_routing
+        from arctis_sound_manager.soft_eq import load_config
+        engine = getattr(self, 'soft_eq', None)
+        status = engine.output.status if engine is not None else {}
+        loopback = status.get('loopback', '') if status.get('running') else ''
+        # The equaliser's "Play on", else generic mode's device, else the headset.
+        wanted = load_config()['output_device'] or device_state.get_physical_out_game()
+        try:
+            macos_routing.take_default(loopback, wanted)
+        except OSError as exc:
+            self.logger.warning("could not move the Mac's output to the headset: %r", exc)
+
+    def _macos_leave_default(self) -> None:
+        """The Mac's output off the headset, to the device picked in Settings
+        (macos_routing.leave_default)."""
+        from arctis_sound_manager import macos_routing
+        generic = device_state.get_physical_out_game()
+        try:
+            moved_to = macos_routing.leave_default(
+                self.general_settings.redirect_audio_on_disconnect_device or '',
+                also=(generic,) if generic else (),
+                previous=getattr(self, '_disconnect_redirected_to', None) or '')
+            if moved_to:
+                self._disconnect_redirected_to = moved_to
+        except OSError as exc:
+            self.logger.warning("could not move the Mac's output off the headset: %r", exc)
 
     def _fallback_disconnect_sink(self) -> str | None:
         """Best sink to fall back to when no redirect device was configured.
@@ -5159,7 +5331,17 @@ class CoreEngine:
         the kernel keeps the interfaces and ASM opens their /dev/hidraw*
         nodes instead (_open_hidraw). If that fails, this falls through to
         the libusb claim below, so the headset still works.
+
+        On macOS there is neither: the OS keeps the interfaces and hidapi is
+        the only way in, with no libusb fallback (_open_hidapi).
         """
+        if IS_MACOS:
+            if self._open_hidapi(usb_device, config):
+                self.permission_error = False
+                self._record_usb_transport('hidapi', None)
+                return True
+            self._record_usb_transport('none', getattr(self, '_hidraw_failure', None))
+            return False
         if _wants_hidraw(self) and not _hidraw_rules_allow(self, usb_device):
             # Rules from before 1.7.0: the node would stay root 0600. Trying
             # anyway hands the interface to the kernel driver and takes it back
@@ -5704,6 +5886,33 @@ class CoreEngine:
         self.logger.info("Using the hidraw transport for %s: %s", config.name, self._hidraw.describe())
         return True
 
+    def _open_hidapi(self, usb_device: TypedDevice, config: DeviceConfiguration) -> bool:
+        """Open the headset's HID interfaces through hidapi (macOS)."""
+        self._close_hidraw()
+        self._hidraw_failure = None
+        interfaces = self._hidraw_interfaces(config)
+        command = self._command_interface_number()
+        try:
+            paths = find_hidapi_paths(usb_device.idVendor, usb_device.idProduct, interfaces)
+        except ImportError as e:
+            self._hidraw_failure = f"hidapi is not installed ({e})"
+            self.logger.error("hidapi: %s — run `uv sync` to install it.", self._hidraw_failure)
+            return False
+        if command not in paths:
+            self._hidraw_failure = f"no HID device for command interface {command}"
+            self.logger.warning("hidapi: no HID device for command interface %d (found: %s)",
+                                command, ", ".join(str(i) for i in sorted(paths)) or "none")
+            return False
+        try:
+            self._hidraw = HidapiTransport(paths, usb_device.idVendor, usb_device.idProduct)
+        except OSError as e:
+            self._hidraw_failure = str(e)
+            self.logger.warning("hidapi: %s", e)
+            return False
+        self.usb_transport_active = 'hidapi'
+        self.logger.info("Using the hidapi transport for %s: %s", config.name, self._hidraw.describe())
+        return True
+
     def _record_usb_transport(self, active: str, fallback_reason: str | None) -> None:
         """Write which transport is talking to the headset, for the bug report.
 
@@ -5713,7 +5922,7 @@ class CoreEngine:
         """
         hidraw = _active_hidraw(self)
         state = {
-            'chosen': 'hidraw' if _wants_hidraw(self) else 'libusb',
+            'chosen': 'hidapi' if IS_MACOS else 'hidraw' if _wants_hidraw(self) else 'libusb',
             'active': active,
             'fallback_reason': fallback_reason,
             'device': self.device_config.name if self.device_config else None,
@@ -5757,7 +5966,7 @@ class CoreEngine:
         if _active_hidraw(self) is not None:
             self._close_hidraw()
             return
-        if getattr(self, 'usb_transport_active', 'libusb') == 'hidraw':
+        if getattr(self, 'usb_transport_active', 'libusb') in _SHARED_HID_TRANSPORTS:
             return
         for interface in self._all_used_interfaces(config):
             try:
@@ -5768,7 +5977,7 @@ class CoreEngine:
 
     def kernel_attach(self, usb_device: TypedDevice, config: DeviceConfiguration) -> bool:
         """Re-attach the kernel driver. Returns False on USB error (best effort)."""
-        if getattr(self, 'usb_transport_active', 'libusb') == 'hidraw':
+        if getattr(self, 'usb_transport_active', 'libusb') in _SHARED_HID_TRANSPORTS:
             # The kernel driver was never detached.
             return True
         self.logger.info(f"Re-attaching kernel driver for device: {usb_device.idProduct:04x}:{usb_device.idVendor:04x} ({config.name})")
@@ -5920,20 +6129,13 @@ class CoreEngine:
 
     def _notify_xruns(self) -> None:
         """Tell the user once, and say what to do about it."""
-        import subprocess
-        try:
-            subprocess.run(
-                ["notify-send", "-a", "Arctis Sound Manager",
-                 "Audio glitches detected",
-                 "The Spatial Audio processing is struggling to keep up, which "
-                 "sounds like crackling. Settings → Audio stability (buffer "
-                 "size) can fix it, at the cost of slightly more latency."],
-                check=False, timeout=5,
-            )
-        except Exception as exc:
-            # notify-send is optional — a headless or minimal session simply
-            # gets the log line instead.
-            self.logger.debug("notify-send unavailable: %r", exc)
+        from arctis_sound_manager.platform_support import notify
+        # Best effort — a headless or minimal session simply gets the log
+        # line instead.
+        notify("Audio glitches detected",
+               "The Spatial Audio processing is struggling to keep up, which "
+               "sounds like crackling. Settings → Audio stability (buffer "
+               "size) can fix it, at the cost of slightly more latency.")
 
     # Status-poll error reporting (#198) ──────────────────────────────────────
     #
@@ -5958,7 +6160,7 @@ class CoreEngine:
 
         if streak == 1 or streak % self._STATUS_POLL_LOG_EVERY == 0:
             hint = ""
-            if errno_val == 110:
+            if errno_val == errno.ETIMEDOUT:
                 # The one worth explaining: nothing is wrong with the cable or
                 # the permissions, the device simply never answers.
                 hint = (" — the device is not answering status requests, so no "
