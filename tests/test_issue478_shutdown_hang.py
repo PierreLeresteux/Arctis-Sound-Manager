@@ -91,6 +91,8 @@ def test_tray_sigterm_does_not_wait_on_the_daemon(monkeypatch):
     from arctis_sound_manager.gui import systray_app
     from arctis_sound_manager.gui.systray_app import QSystrayApp
 
+    # On macOS launchd owns the daemon: there is no service to stop.
+    monkeypatch.setattr(systray_app, "AUDIO_SUPPORTED", True)
     stops = []
     monkeypatch.setattr(systray_app.sc, "stop",
                         lambda *s, **kw: stops.append((s, kw)) or True)

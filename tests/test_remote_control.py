@@ -14,6 +14,14 @@ pytest.importorskip("PySide6")
 from arctis_sound_manager import remote_control as rc  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _linux(monkeypatch):
+    """The PipeWire channels; macOS has its own path (test_macos_preset_cli)."""
+    monkeypatch.setattr(rc, "IS_MACOS", False)
+    monkeypatch.setattr(rc, "AUDIO_SUPPORTED", True)
+    monkeypatch.setattr(rc, "PRESET_CHANNELS", ("game", "chat", "media", "aux", "micro", "output"))
+
+
 # ── presets ──────────────────────────────────────────────────────────────────
 
 def test_apply_preset_rejects_unknown_channel():

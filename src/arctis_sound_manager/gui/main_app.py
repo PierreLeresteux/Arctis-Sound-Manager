@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from arctis_sound_manager.gui.base_app import QBaseDesktopApp
+from arctis_sound_manager.platform_support import AUDIO_SUPPORTED, IS_MACOS
 from arctis_sound_manager.gui.components import (
     CLIPS_ICON,
     EQUALIZER_ICON,
@@ -36,6 +37,7 @@ from arctis_sound_manager.gui.components import (
     SETTINGS_ICON,
     SidebarButton,
 )
+from arctis_sound_manager.gui import tooltip_style
 from arctis_sound_manager.gui.dbus_wrapper import DbusWrapper
 from arctis_sound_manager.gui.dac_page import DacPage
 from arctis_sound_manager.gui.device_page import DevicePage
@@ -82,6 +84,14 @@ PAGE_THEME_EDITOR = 7
 
 # Pause between background page builds (see QMainApp._background_step).
 _BACKGROUND_STEP_GAP_MS = 50
+
+# Pages built on PipeWire (the channel mixer, Clips): their sidebar entries
+# are hidden where there is none (macOS). The pages are still built, since
+# every sidebar index is also its stack index. The equaliser stays: on macOS
+# the Sonar EQ runs in the daemon's soft_eq, and the custom EQ is the
+# headset's own.
+AUDIO_PAGES = (PAGE_HOME, PAGE_CLIPS)
+DEFAULT_PAGE = PAGE_HOME if AUDIO_SUPPORTED else PAGE_HEADSET
 
 
 #: Sidebar icon sizes. Help is deliberately smaller — see the note on
@@ -196,6 +206,8 @@ class QMainApp(QBaseDesktopApp):
         # Before any page is built: skip re-applying unchanged widget sheets.
         from arctis_sound_manager.gui.theme import install_stylesheet_dedup
         install_stylesheet_dedup()
+        # Tooltips take their widget's stylesheets too: keep them on the theme.
+        self._tooltip_styler = tooltip_style.install(app, self._general_settings.theme)
 
         # Settings that arrive before the window exists are held here and
         # applied once it does (see on_settings_received, #432).
@@ -236,9 +248,11 @@ class QMainApp(QBaseDesktopApp):
 
         # DAC tab hidden by default until device confirms it has a DAC
         self._sidebar_buttons[PAGE_DAC].setVisible(False)
+        if not AUDIO_SUPPORTED:
+            for page in AUDIO_PAGES:
+                self._sidebar_buttons[page].setVisible(False)
 
-        # Start on home page
-        self._switch_page(PAGE_HOME)
+        self._switch_page(DEFAULT_PAGE)
 
         # Check for updates (non-blocking background thread)
         from arctis_sound_manager.update_checker import UpdateCheckWorker
@@ -424,6 +438,9 @@ class QMainApp(QBaseDesktopApp):
         retheme_widgets()
         t = get_theme(theme_name)
         self.app.setStyleSheet(build_qss(theme_name))
+        self._tooltip_styler.set_theme(theme_name)
+        if getattr(self, '_stale_banner', None) is not None:
+            self._stale_banner.apply_theme(t)
         for btn in self._sidebar_buttons:
             btn.update_colors(t)
         # Propagate to every page that implements apply_theme. Pages not built
@@ -640,6 +657,15 @@ class QMainApp(QBaseDesktopApp):
             else:
                 self._stack.addWidget(QWidget())
 
+        # macOS: nothing restarts the daemon after an update, so the window
+        # says when it runs older code than the one on disk.
+        self._stale_banner = None
+        if IS_MACOS:
+            from arctis_sound_manager.gui.daemon_stale_banner import DaemonStaleBanner
+            self._stale_banner = DaemonStaleBanner(content_wrapper)
+            self._stale_banner.restarted.connect(self._on_stale_daemon_restarted)
+            content_layout.addWidget(self._stale_banner)
+
         content_layout.addWidget(self._stack)
         root_layout.addWidget(content_wrapper, stretch=1)
 
@@ -677,7 +703,7 @@ class QMainApp(QBaseDesktopApp):
         """
         buttons = getattr(self, "_sidebar_buttons", None) or []
         if PAGE_CLIPS < len(buttons):
-            buttons[PAGE_CLIPS].setVisible(True)
+            buttons[PAGE_CLIPS].setVisible(AUDIO_SUPPORTED)
 
         # Clips can be switched on or off from the tab itself while the window
         # is open, and the tab has to follow without a restart.
@@ -768,6 +794,13 @@ class QMainApp(QBaseDesktopApp):
         if was_on_clips or wants_recorder:
             self._switch_page(PAGE_CLIPS)
 
+    @Slot(bool)
+    def _on_stale_daemon_restarted(self, ok: bool) -> None:
+        """The daemon is on the new code: so must this window be, if it was older too."""
+        from arctis_sound_manager.runtime_staleness import RUNNING_CODE_STAMP, code_changed_since
+        if ok and code_changed_since(RUNNING_CODE_STAMP):
+            self.restart_on_new_code("the daemon was restarted on newer code")
+
     def restart_on_new_code(self, reason: str) -> None:
         """Replace this process with one running the code now on disk.
 
@@ -842,6 +875,10 @@ class QMainApp(QBaseDesktopApp):
             # may not exist yet (#432). Kept for the end of __init__.
             self._early_settings = settings
             return
+        # Before the "nothing changed" return: the code on disk changes
+        # without the settings changing.
+        if getattr(self, '_stale_banner', None) is not None:
+            self._stale_banner.update_from_settings(settings)
         if settings == self.settings:
             return
         self.settings = settings
@@ -849,7 +886,7 @@ class QMainApp(QBaseDesktopApp):
         self._sidebar_buttons[PAGE_DAC].setVisible(has_dac)
         self._sidebar.fit_buttons()
         if not has_dac and self._stack.currentIndex() == PAGE_DAC:
-            self._switch_page(PAGE_HOME)
+            self._switch_page(DEFAULT_PAGE)
 
         self._apply_hardware_eq_settings(settings)
         self._check_permission_error(settings)

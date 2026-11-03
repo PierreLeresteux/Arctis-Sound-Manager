@@ -8,6 +8,10 @@ from arctis_sound_manager.gui import events_section as ev
 
 @pytest.fixture()
 def section(monkeypatch):
+    # The Linux card: on a Mac the PipeWire-only rows are left out.
+    monkeypatch.setattr(ev, 'AUDIO_SUPPORTED', True)
+    monkeypatch.setattr(ev, 'IS_MACOS', False)
+    monkeypatch.setattr(ev, '_ROUTING', True)
     from PySide6.QtWidgets import QApplication
     QApplication.instance() or QApplication([])
     monkeypatch.setattr(ev.DbusWrapper, 'request_list_options', MagicMock())
@@ -199,3 +203,34 @@ def test_settings_page_hosts_the_events_card(monkeypatch):
     page.update_status({})
     page.apply_theme()
     assert not hasattr(headset_page.HeadsetPage, '_events_card')
+
+
+def test_on_macos_the_sound_follows_the_headset_without_channels(monkeypatch):
+    # macos_routing moves the Mac's output and input: no channel to pick.
+    from PySide6.QtWidgets import QApplication
+    QApplication.instance() or QApplication([])
+    monkeypatch.setattr(ev, 'AUDIO_SUPPORTED', False)
+    monkeypatch.setattr(ev, 'IS_MACOS', True)
+    monkeypatch.setattr(ev, '_ROUTING', True)
+    monkeypatch.setattr(ev.DbusWrapper, 'request_list_options', MagicMock())
+    monkeypatch.setattr(ev.QEventsSection, '_read_autostart', staticmethod(lambda: True))
+    monkeypatch.setattr(ev, '_t', lambda key, **kw: key + (str(sorted(kw.items())) if kw else ''))
+    section = ev.QEventsSection()
+    section.update_status({'headset': {'mic_status': {}}})
+    section.update_settings(_settings(general={'micro_autoswitch': 3}))
+    rows = section._rows
+    assert _texts(rows['connect'])[0] == ("event_sound_to[('device', 'Arctis GameBuds')]", True)
+    assert _texts(rows['disconnect'])[0][0] == "event_sound_to[('device', 'usb')]"
+    assert _texts(rows['disconnect'])[1][0].startswith('event_mic_to')
+    assert not rows['mute'].isHidden()
+    assert len(section._mic_toggles) == 3
+    keys = {k for p in section._panels for k in p._keys}
+    assert "redirect_audio_on_connect" in keys and 'micro_alt_source' in keys
+    assert 'redirect_audio_on_connect_channel' not in keys
+
+
+def test_without_pipewire_or_coreaudio_nothing_is_promised(section, monkeypatch):
+    monkeypatch.setattr(ev, '_ROUTING', False)
+    section.update_status({'headset': {'mic_status': {}}})
+    section.update_settings(_settings())
+    assert all(section._rows[k].isHidden() for k in ('connect', 'disconnect', 'mute'))

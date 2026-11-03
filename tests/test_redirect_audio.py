@@ -20,6 +20,14 @@ import pytest
 
 # ── helpers ────────────────────────────────────────────────────────────────
 
+
+@pytest.fixture(autouse=True)
+def _linux(pin_platform):
+    """PipeWire's sinks: on macOS the Mac's output is moved instead
+    (test_macos_routing)."""
+    pin_platform(macos=False)
+
+
 def _make_sink(node_name, index, vendor_id_hex='', nick=''):
     s = MagicMock()
     s.name = node_name
