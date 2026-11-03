@@ -20,6 +20,13 @@ import pytest
 from arctis_sound_manager.settings import GeneralSettings
 
 
+@pytest.fixture(autouse=True)
+def _linux(pin_platform):
+    """PipeWire's sinks: on macOS the Mac's output is moved instead
+    (test_macos_routing)."""
+    pin_platform(macos=False)
+
+
 def _config(name):
     return {c.name: c for c in [*GeneralSettings.settings_config,
                                 *GeneralSettings.dac_settings_config]}[name]

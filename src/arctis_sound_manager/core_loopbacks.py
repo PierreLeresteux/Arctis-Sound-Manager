@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from arctis_sound_manager import device_state
 from arctis_sound_manager.settings import GeneralSettings
+from arctis_sound_manager.platform_support import AUDIO_SUPPORTED, IS_MACOS
 
 
 def _hush_state_file() -> Path:
@@ -511,6 +512,8 @@ class LoopbacksMixin:
         set to before a setting changed (see output_balance.apply). Returns
         True when a volume changed.
         """
+        if IS_MACOS:
+            return self._macos_output_balance()
         from arctis_sound_manager import output_balance
         if not device_state.is_device_set():
             return False
@@ -586,9 +589,10 @@ class LoopbacksMixin:
         (device attached) rebuilds the on-disk conf(s) and, only when something
         actually changed, restarts the ``filter-chain`` service to reload them.
         Runs off the D-Bus event loop (blocking restart). No-op when no device
-        is attached or when the confs already match the JSON.
+        is attached or when the confs already match the JSON, and where there
+        is no PipeWire (macOS).
         """
-        if not device_state.is_device_set():
+        if not AUDIO_SUPPORTED or not device_state.is_device_set():
             return
         if not self._spatial_apply_lock.acquire(blocking=False):
             # An apply is already restarting the filter-chain; it will pick up
@@ -689,10 +693,11 @@ class LoopbacksMixin:
         regenerate_hesuvi_if_changed(), the same regen-without-restart half
         apply_spatial_audio_change() already builds on.
 
-        No-op when no device is attached. Returns whether anything changed
-        (informational only — the caller restarts unconditionally either way).
+        No-op when no device is attached, or with no PipeWire. Returns whether
+        anything changed (informational only — the caller restarts
+        unconditionally either way).
         """
-        if not device_state.is_device_set():
+        if not AUDIO_SUPPORTED or not device_state.is_device_set():
             return False
         try:
             from arctis_sound_manager.sonar_to_pipewire import regenerate_hesuvi_if_changed

@@ -16,6 +16,7 @@ from arctis_sound_manager.gui.dbus_wrapper import DbusWrapper
 from arctis_sound_manager.gui.qt_widgets.no_wheel_slider import NoWheelSlider
 from arctis_sound_manager.gui.qt_widgets.q_dual_state import QDualState
 from arctis_sound_manager.i18n import I18n
+from arctis_sound_manager.platform_support import IS_MACOS
 
 _SEND_DELAY_MS = 200  # coalesce a drag into a few writes, not one per pixel
 
@@ -55,7 +56,9 @@ class QOutputBalanceWidget(QWidget):
         toggle_row.addStretch(1)
         layout.addLayout(toggle_row)
 
-        self._hint = QLabel(_t('output_balance_hint'))
+        # On macOS the equaliser applies it, or the headset's balance control
+        # when it has one (core._macos_output_balance).
+        self._hint = QLabel(_t('output_balance_hint_macos' if IS_MACOS else 'output_balance_hint'))
         self._hint.setWordWrap(True)
         layout.addWidget(self._hint)
 

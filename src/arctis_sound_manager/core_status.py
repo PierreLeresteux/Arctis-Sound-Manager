@@ -8,6 +8,8 @@ unchanged.
 """
 
 import asyncio
+import errno
+
 import usb
 
 
@@ -81,20 +83,13 @@ class StatusMixin:
 
     def _notify_xruns(self) -> None:
         """Tell the user once, and say what to do about it."""
-        import subprocess
-        try:
-            subprocess.run(
-                ["notify-send", "-a", "Arctis Sound Manager",
-                 "Audio glitches detected",
-                 "The Spatial Audio processing is struggling to keep up, which "
-                 "sounds like crackling. Settings → Audio stability (buffer "
-                 "size) can fix it, at the cost of slightly more latency."],
-                check=False, timeout=5,
-            )
-        except Exception as exc:
-            # notify-send is optional — a headless or minimal session simply
-            # gets the log line instead.
-            self.logger.debug("notify-send unavailable: %r", exc)
+        from arctis_sound_manager.platform_support import notify
+        # Best effort — a headless or minimal session simply gets the log
+        # line instead.
+        notify("Audio glitches detected",
+               "The Spatial Audio processing is struggling to keep up, which "
+               "sounds like crackling. Settings → Audio stability (buffer "
+               "size) can fix it, at the cost of slightly more latency.")
 
     # Status-poll error reporting (#198) ──────────────────────────────────────
     #
@@ -119,7 +114,7 @@ class StatusMixin:
 
         if streak == 1 or streak % self._STATUS_POLL_LOG_EVERY == 0:
             hint = ""
-            if errno_val == 110:
+            if errno_val == errno.ETIMEDOUT:
                 # The one worth explaining: nothing is wrong with the cable or
                 # the permissions, the device simply never answers.
                 hint = (" — the device is not answering status requests, so no "
