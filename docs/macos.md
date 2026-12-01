@@ -13,13 +13,16 @@ ASM runs on macOS for **headset control** and the **equaliser**. The other audio
   - **Redirect Audio on Disconnect** moves the output to the device picked below it when the headset goes off, or to the Mac's own speakers when none is picked or it is unplugged. An output you already moved elsewhere is left alone. Picking another device while the headset is away moves the sound there at once.
 - **The microphone follows the headset** (Headset › Events, the connect, disconnect and mic-muted rows): **Switch the mic** moves to the alternate microphone picked under it while the headset is off or its mic muted, and back to the headset's after. While the equaliser processes the microphone, apps keep recording its BlackHole and only the mic it reads changes; otherwise the Mac's input moves.
 - **Separate left and right volume** (Headset page): while the Sonar equaliser plays the Mac's sound, it sets each ear's level itself. Otherwise the headset's own **Balance** (the one in System Settings › Sound) carries the difference between the two sides, on headsets that have one; on the others the levels only apply with the equaliser on. While the equaliser plays, ASM keeps that Balance centred so the difference is not applied twice, and it only puts back a Balance it set itself.
-- **Generic mode** (Settings › Generic Device): ASM without a SteelSeries headset. Pick the output, and optionally the microphone, under it: the equaliser and the Micro tab then run on them as on a headset, when their own **Play on** and **Microphone** are left on automatic.
+- **Generic mode** (Settings › Without a SteelSeries headset): ASM without a SteelSeries headset. Pick the output, and optionally the microphone, under it: the equaliser and the Micro tab then run on them as on a headset, when their own **Play on** and **Microphone** are left on automatic.
 - **Equaliser** (Equalizer page), see [Equaliser](#equaliser):
   - the headset's own 10-band EQ (Custom EQ), on headsets that have one (Arctis Nova family, GameBuds);
   - the Sonar EQ on the Mac's sound, on every headset: parametric curve, Sonar presets, Bass / Voice / Treble, Boost, Smart Volume and Spatial Audio, for stereo and 5.1 / 7.1 sources;
   - the Micro channel on the headset's microphone: curve, presets, noise reduction, noise gate and compressor;
   - **Automatic preset per game**, see [below](#automatic-preset-per-game).
-- **Tray**: battery and status in the menu bar, and the Sonar presets.
+- **At login** (Headset › Events, **When you log in**): **Start Arctis Sound Manager**, see [Start at login](#start-at-login), and **Download new Sonar presets**, which fetches the community presets when the app starts.
+- **Themes**, including **Follow the system**, which takes macOS's light or dark appearance and accent colour.
+- **Tray**: battery and status in the menu bar, the Sonar presets, and **Maintenance › Restart the daemon**.
+- **Updates**: when the daemon still runs the code from before an update, the window offers to restart it, see [Restart the daemon](#restart-the-daemon).
 - **CLI**: `asm-cli status` and the `asm-cli tools` probes.
 
 The ChatMix dial still mixes game and chat as usual. On headsets that have one, such as the Arctis 9, the mix is done in the dongle itself. ASM only shows the dial position.
@@ -30,6 +33,7 @@ Everything built on PipeWire is hidden on macOS:
 
 - the Game / Chat / Media / Aux channels and their mixer (Home page): the Sonar EQ runs on the Mac's whole sound, as one channel;
 - the microphone's noise cancelling (RNNoise, DeepFilterNet): they are Linux plugins;
+- Streamer mode (the Stream Mix for OBS);
 - Clips, the media router and Stream Guard.
 
 macOS has no equivalent of PipeWire's virtual sinks and filter-chain. Splitting the sound per app would mean writing a CoreAudio driver.
@@ -37,7 +41,8 @@ macOS has no equivalent of PipeWire's virtual sinks and filter-chain. Splitting 
 Also not supported yet:
 
 - the GameBuds charging case;
-- "Now playing" on the base's screen: it reads MPRIS, which macOS does not have.
+- "Now playing" on the base's screen: it reads MPRIS, which macOS does not have;
+- the **Chat/Mix Overlay** and **DAC Wheel Overlay** (Settings › Interface & Tray): their switches are there but do nothing, as the overlays follow PipeWire's streams and draw through GNOME's or layer-shell's overlay.
 
 ## How it works
 
@@ -243,13 +248,14 @@ directly. Copied to another Mac through a download or AirDrop, Gatekeeper
 blocks it: right-click it and choose **Open**, or run
 `xattr -dr com.apple.quarantine "/Applications/Arctis Sound Manager.app"`.
 
-If you move the app after turning on **Launch at startup**, turn it off and
-on again so the LaunchAgents point at the new place.
+If you move the app after turning on **Start Arctis Sound Manager** (see
+[Start at login](#start-at-login)), turn it off and on again so the
+LaunchAgents point at the new place.
 
 ## Start at login
 
-In the GUI, open the **Settings** page and turn on **Launch at startup**.
-It writes two LaunchAgents in `~/Library/LaunchAgents`, one for the daemon
+In the GUI, open the **Headset** page, then in the **Events** card the
+**When you log in** row, and turn on **Start Arctis Sound Manager**. It writes two LaunchAgents in `~/Library/LaunchAgents`, one for the daemon
 (`com.github.arctis-sound-manager.daemon`) and one for the menu bar icon
 (`com.github.arctis-sound-manager.gui`). They point at the scripts of the
 environment the GUI runs from: the app, or your checkout when you run
@@ -289,8 +295,8 @@ rm ~/Library/LaunchAgents/com.github.arctis-sound-manager.daemon.plist
 replugging a dongle, or when the equaliser or the headset settings stop
 answering. It stops the daemon cleanly (the equaliser gives the system
 output and input back), kills it if it does not stop within 10 seconds, then
-starts it through its LaunchAgent when **Launch at startup** is on, or from
-the app otherwise. From a terminal, with the LaunchAgent loaded:
+starts it through its LaunchAgent when **Start Arctis Sound Manager** is on,
+or from the app otherwise. From a terminal, with the LaunchAgent loaded:
 
 ```bash
 launchctl kickstart -k gui/$(id -u)/com.github.arctis-sound-manager.daemon
@@ -317,4 +323,11 @@ compared by version only.
   ```
 
   Attach that output to a bug report.
+- **`D-Bus name 'name.giacomofurlan.ArctisManager.Next' is already taken`.**
+  Another program holds the daemon's name on the session bus, most often
+  another asm-daemon. The message says which: `held by pid N (…)`, followed
+  by its command line. Stop it with `kill N`, or with
+  `launchctl bootout gui/$(id -u)/com.github.arctis-sound-manager.daemon`
+  when it is the LaunchAgent's, then start yours again. The `systemctl`
+  command the message suggests is for Linux.
 - **macOS asks for Input Monitoring.** Grant it to your terminal (or to Python). Reading some HID interfaces needs it, depending on the headset.
