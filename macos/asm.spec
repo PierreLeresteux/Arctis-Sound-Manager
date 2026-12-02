@@ -6,6 +6,7 @@
 # Contents/MacOS: asm-gui (what the app opens), asm-daemon (started by the
 # GUI, or by its LaunchAgent) and asm-cli.
 
+import os
 import re
 from pathlib import Path
 
@@ -13,6 +14,8 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy
 
 ROOT = Path(SPECPATH).parent
 SCRIPTS = ROOT / 'src' / 'arctis_sound_manager' / 'scripts'
+#: The oldest macOS the app runs on: build-app.sh exports it and checks the bundle.
+MIN_MACOS = os.environ.get('MACOSX_DEPLOYMENT_TARGET', '15.0')
 VERSION = re.search(r'^version = "(.+)"', (ROOT / 'pyproject.toml').read_text(), re.M)[1]
 
 # Device profiles, translations, images, presets, HRIRs: everything the
@@ -22,11 +25,18 @@ datas = collect_data_files('arctis_sound_manager') + copy_metadata('arctis-sound
 hiddenimports = collect_submodules('arctis_sound_manager')
 
 # pyusb loads libusb through ctypes, which PyInstaller cannot see: ship
-# Homebrew's copy so the app does not need it installed.
-LIBUSB = Path('/opt/homebrew/lib/libusb-1.0.dylib')
-if not LIBUSB.exists():
-    LIBUSB = Path('/usr/local/lib/libusb-1.0.dylib')
+# libusb-package's copy, built for macOS 11 and later (Homebrew's needs the
+# macOS it was built on), so the app does not need it installed.
+import libusb_package  # noqa: E402
+LIBUSB = Path(libusb_package.get_library_path())
 binaries = [(str(LIBUSB.resolve()), '.')]
+
+# The session bus the daemon and the GUI talk over, when the Mac has none
+# (platform_support.private_session_bus): built by build-dbus.sh.
+DBUS_DAEMON = ROOT / 'build' / 'dbus' / 'dbus-daemon'
+if not DBUS_DAEMON.exists():
+    raise SystemExit('build/dbus/dbus-daemon is missing: run macos/build-dbus.sh')
+binaries.append((str(DBUS_DAEMON), '.'))
 
 # Linux-only, or never reached on macOS.
 excludes = ['pulsectl', 'pyudev', 'tkinter',
@@ -73,6 +83,7 @@ app = BUNDLE(
         'NSMicrophoneUsageDescription':
             "Arctis Sound Manager reads the Mac's sound from BlackHole "
             "to run the equaliser on it.",
-        'LSMinimumSystemVersion': '13.0',
+        # PySide6 6.11's binaries (pyproject.toml); build-app.sh checks every one.
+        'LSMinimumSystemVersion': MIN_MACOS,
     },
 )
