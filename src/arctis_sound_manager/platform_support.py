@@ -12,7 +12,9 @@ call fail on its own.
 The daemon and the GUI still talk over D-Bus. Homebrew's dbus runs a
 session bus per login through launchd, but advertises it as a `launchd:`
 address that dbus-next cannot parse: prepare_session_bus_env() resolves it
-to the unix socket behind it before the first connection.
+to the unix socket behind it before the first connection. Without one (no
+Homebrew, or its LaunchAgent not loaded), ASM starts a bus of its own with
+the dbus-daemon ASM.app ships (macos/build-dbus.sh), or Homebrew's.
 
 It also works around a dbus-next bug that only macOS triggers. A unix
 socket there has an 8 KiB send buffer, so a large message (the status or
@@ -44,10 +46,14 @@ IS_APP_BUNDLE = IS_MACOS and getattr(sys, 'frozen', False)
 _LAUNCHD_SOCKET_VAR = 'DBUS_LAUNCHD_SESSION_BUS_SOCKET'
 
 
+def runtime_dir() -> str:
+    """Per-user folder for the daemon's lock and ASM's own session bus."""
+    return os.environ.get('XDG_RUNTIME_DIR') or f'/tmp/arctis-{os.getuid()}'
+
+
 def daemon_lock_path() -> str:
     """The file asm-daemon holds an exclusive flock on while it runs."""
-    runtime_dir = os.environ.get('XDG_RUNTIME_DIR') or f'/tmp/arctis-{os.getuid()}'
-    return os.path.join(runtime_dir, 'arctis-manager.lock')
+    return os.path.join(runtime_dir(), 'arctis-manager.lock')
 
 
 def script_path(name: str) -> str:
@@ -205,11 +211,111 @@ def prepare_session_bus_env() -> None:
     if address and not address.startswith('launchd:'):
         return
     socket = os.environ.get(_LAUNCHD_SOCKET_VAR) or _launchctl_getenv(_LAUNCHD_SOCKET_VAR)
-    if not socket:
-        logger.warning("No D-Bus session bus: install `brew install dbus` and load its "
-                       "session LaunchAgent (see docs/macos.md).")
+    if socket:
+        os.environ['DBUS_SESSION_BUS_ADDRESS'] = f'unix:path={socket}'
         return
-    os.environ['DBUS_SESSION_BUS_ADDRESS'] = f'unix:path={socket}'
+    address = private_session_bus()
+    if address is None:
+        logger.warning("No D-Bus session bus, and no dbus-daemon to start one: "
+                       "`brew install dbus` (see docs/macos.md).")
+        return
+    os.environ['DBUS_SESSION_BUS_ADDRESS'] = address
+
+
+#: ASM's own session bus: any app of the user's may use it, as a session bus.
+_BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <keep_umask/>
+  <listen>unix:path={socket}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"""
+
+
+def dbus_daemon_path() -> str | None:
+    """The dbus-daemon ASM.app ships, else one installed on the Mac."""
+    if IS_APP_BUNDLE:
+        # PyInstaller puts the app's binaries in Contents/Frameworks.
+        bundled = os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(sys.executable)),
+                               'dbus-daemon')
+        if os.access(bundled, os.X_OK):
+            return bundled
+    for candidate in (shutil.which('dbus-daemon'), '/opt/homebrew/bin/dbus-daemon',
+                      '/usr/local/bin/dbus-daemon'):
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _socket_answers(path: str) -> bool:
+    import socket
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(1.0)
+        try:
+            sock.connect(path)
+        except OSError:
+            return False
+    return True
+
+
+def private_session_bus(timeout: float = 5.0) -> str | None:
+    """The address of ASM's own session bus, started when it is not running.
+
+    In runtime_dir(), so the GUI and the daemon find the same one. They may
+    both start at once (the app opens and starts the daemon): a lock lets
+    one of them start the bus and the other wait for it. dbus-daemon forks
+    into the background and outlives both, as a session bus would. None
+    when there is no dbus-daemon to run, or it did not start.
+    """
+    import fcntl
+    import time
+    from xml.sax.saxutils import escape
+
+    folder = runtime_dir()
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    socket_path = os.path.join(folder, 'dbus-session')
+    address = f'unix:path={socket_path}'
+    if _socket_answers(socket_path):
+        return address
+    daemon = dbus_daemon_path()
+    if daemon is None:
+        return None
+    with open(os.path.join(folder, 'dbus-session.lock'), 'a') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if _socket_answers(socket_path):
+            return address
+        try:
+            os.unlink(socket_path)          # left by a bus that is gone
+        except FileNotFoundError:
+            pass
+        config = os.path.join(folder, 'dbus-session.conf')
+        with open(config, 'w') as handle:
+            handle.write(_BUS_CONFIG.replace('{socket}', escape(socket_path)))
+        try:
+            started = subprocess.run([daemon, '--fork', f'--config-file={config}'],
+                                     stdin=subprocess.DEVNULL, capture_output=True,
+                                     text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("could not start a D-Bus session bus with %s: %r", daemon, exc)
+            return None
+        if started.returncode != 0:
+            logger.warning("dbus-daemon did not start: %s", started.stderr.strip())
+            return None
+        deadline = time.monotonic() + timeout
+        while not _socket_answers(socket_path):
+            if time.monotonic() > deadline:
+                logger.warning("ASM's D-Bus session bus does not answer at %s", socket_path)
+                return None
+            time.sleep(0.05)
+    logger.info("Started a D-Bus session bus at %s (%s)", socket_path, daemon)
+    return address
 
 
 def _patch_dbus_next_partial_writes() -> None:
