@@ -48,9 +48,39 @@ Also not supported yet:
 
 macOS keeps every HID interface for itself, so ASM cannot claim the headset through libusb the way it does on Linux. On macOS it goes through **hidapi** (IOHIDManager) instead, and shares the interfaces with the system.
 
-The daemon and the GUI talk over D-Bus. On macOS that is Homebrew's session bus.
+The daemon and the GUI talk over D-Bus: Homebrew's session bus when its LaunchAgent runs, otherwise a bus of ASM's own. The first of them to start runs it with the `dbus-daemon` the app ships (or Homebrew's, from a checkout), its socket in `/tmp/arctis-<uid>/dbus-session`, and it keeps running after both quit, as a session bus would.
 
 ## Install
+
+### The app
+
+The app needs **macOS 15 (Sequoia) or later**, and nothing else: no
+Homebrew, no Python. BlackHole is only needed for the
+[equaliser](#equaliser).
+
+1. Take the DMG for your Mac's processor: `arm64` for Apple silicon (M1 and
+   later), `x86_64` for Intel. **About This Mac** says which (**Chip** or
+   **Processor**).
+2. Open the DMG and drag **Arctis Sound Manager** onto **Applications**.
+3. Open it once from **Applications**. macOS refuses: the app is not
+   notarised by Apple, which takes a paid Apple developer account. Click
+   **Done** (not **Move to Bin**), open **System Settings › Privacy &
+   Security**, scroll to **Security**, click **Open Anyway** next to
+   *"Arctis Sound Manager" was blocked*, then **Open Anyway** again and your
+   password. macOS then opens it like any other app. From a terminal, this
+   does the same, before the first opening:
+
+   ```bash
+   xattr -dr com.apple.quarantine "/Applications/Arctis Sound Manager.app"
+   ```
+
+   Right-clicking the app and choosing **Open** no longer works since
+   macOS 15.
+
+The app lives in the menu bar (no Dock icon) and starts the daemon itself.
+To start both at login, see [Start at login](#start-at-login).
+
+### From the source
 
 1. Install the requirements:
 
@@ -60,7 +90,10 @@ The daemon and the GUI talk over D-Bus. On macOS that is Homebrew's session bus.
 
    You also need [uv](https://docs.astral.sh/uv/).
 
-2. Start the D-Bus session bus. Homebrew ships its LaunchAgent, but `brew services` does not load it, so load it by hand:
+2. Optionally, start Homebrew's D-Bus session bus. Without it, ASM starts
+   a bus of its own with Homebrew's `dbus-daemon` (see
+   [How it works](#how-it-works)). Homebrew ships its LaunchAgent, but
+   `brew services` does not load it, so load it by hand:
 
    ```bash
    cp "$(brew --prefix dbus)/org.freedesktop.dbus-session.plist" ~/Library/LaunchAgents/
@@ -220,33 +253,57 @@ sound.
 ## Build the app
 
 `macos/build-app.sh` builds **Arctis Sound Manager.app**, a self-contained
-app with its own Python, Qt, hidapi and libusb: copy it to `/Applications`
-and start it like any other app. It still needs Homebrew's D-Bus session bus
-(step 2 of the install). Building it needs the checkout, `uv` and
-`brew install libusb`. The script builds in its own environment
-(`build/app-venv`) on a Python 3.13 that uv downloads if needed, because
-PyInstaller needs a Python with a shared `libpython`, which the Python
-behind your `.venv` may not have:
+app with its own Python, Qt, hidapi, libusb and `dbus-daemon`, and a DMG to
+hand it out. It needs the checkout, `uv` and Xcode's command line tools
+(`xcode-select --install`), nothing from Homebrew. It builds for one
+processor at a time; from Apple silicon, it builds the Intel app too,
+through Rosetta (`softwareupdate --install-rosetta`):
 
 ```bash
-./macos/build-app.sh
-cp -R "dist/Arctis Sound Manager.app" /Applications/
+./macos/build-app.sh            # this Mac's processor
+./macos/build-app.sh x86_64     # Intel
+./macos/build-app.sh arm64      # Apple silicon
 ```
 
-The app lives in the menu bar, without a Dock icon. Opening it also starts
-the daemon in the background, when none is running; quitting the app leaves
-the daemon running. The daemon logs to `~/Library/Logs/asm-daemon.log`. The
-CLI is inside the app:
+Each run gives `dist/<arch>/Arctis Sound Manager.app` and
+`dist/Arctis-Sound-Manager-<version>-<arch>.dmg`. Two separate apps rather
+than one universal app: numpy and the Python behind it come for one
+processor. To install the one you built:
+
+```bash
+cp -R "dist/$(uname -m)/Arctis Sound Manager.app" /Applications/
+```
+
+What the script does:
+
+- builds in its own environment (`build/app-venv-<arch>`) on a Python 3.13
+  for that processor, which uv downloads if needed: PyInstaller needs a
+  Python with a shared `libpython`, which the Python behind your `.venv` may
+  not have;
+- builds `dbus-daemon` from the D-Bus release (`macos/build-dbus.sh`, once,
+  into `build/dbus/`): one binary for both processors, linked only against
+  what macOS has;
+- checks every binary in the app (`macos/check-bundle.py`): each must hold
+  code for that processor and run on macOS 15. A Python package whose
+  binaries need a newer macOS than their wheel says (PySide6 6.12's need
+  macOS 26) fails the build here, rather than the app failing to open on
+  someone's Mac. That is why PySide6 stays below 6.12 on macOS, and why
+  libusb comes from the `libusb-package` wheel rather than Homebrew;
+- checks the app's signature. It is signed *ad hoc*, without a developer
+  certificate: enough for macOS to run it, not to trust a downloaded copy
+  without **Open Anyway** (see [The app](#the-app)).
+
+Built on this Mac, the app opens directly: only downloaded files are
+checked by Gatekeeper. Each build signs it anew, so macOS asks again for
+the microphone (the equaliser's BlackHole) after an update.
+
+Opening the app also starts the daemon in the background, when none is
+running; quitting the app leaves the daemon running. The daemon logs to
+`~/Library/Logs/asm-daemon.log`. The CLI is inside the app:
 
 ```bash
 "/Applications/Arctis Sound Manager.app/Contents/MacOS/asm-cli" status
 ```
-
-The app is built for the Mac that builds it (Apple silicon or Intel) and is
-not signed with a developer certificate. Built on this Mac, it opens
-directly. Copied to another Mac through a download or AirDrop, Gatekeeper
-blocks it: right-click it and choose **Open**, or run
-`xattr -dr com.apple.quarantine "/Applications/Arctis Sound Manager.app"`.
 
 If you move the app after turning on **Start Arctis Sound Manager** (see
 [Start at login](#start-at-login)), turn it off and on again so the
@@ -315,7 +372,8 @@ compared by version only.
 
 ## Troubleshooting
 
-- **`No D-Bus session bus` in the log.** The session bus LaunchAgent is not loaded: redo step 2 of the install. To check that it is loaded, run `launchctl getenv DBUS_LAUNCHD_SESSION_BUS_SOCKET`. It should print a path.
+- **`No D-Bus session bus, and no dbus-daemon to start one` in the log.** From a checkout: `brew install dbus`. The app has its own; this means it was damaged, so copy it again.
+- **`dbus-daemon did not start` or `does not answer` in the log.** ASM's own bus could not start in `/tmp/arctis-<uid>`. Check that the folder belongs to you; deleting it and restarting the app starts a new bus.
 - **`hidapi: no HID device for command interface N`.** macOS does not list the interface ASM expects. To see what it does list, run:
 
   ```bash
